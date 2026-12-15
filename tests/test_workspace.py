@@ -1,0 +1,196 @@
+from pathlib import Path
+
+import pytest
+
+from devloop.agent import ToolError
+from devloop.workspace import PathError, Workspace
+
+
+@pytest.fixture
+def repo(tmp_path):
+    """A repo next to a folder that the agent must not reach."""
+    root = tmp_path / "repo"
+    (root / "src" / "pkg").mkdir(parents=True)
+    (root / ".git").mkdir()
+    (root / "README.md").write_text("readme")
+    (root / "src" / "app.py").write_text("app")
+    (root / "src" / "pkg" / "mod.py").write_text("mod")
+    (root / ".git" / "config").write_text("config")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("secret")
+    return root
+
+
+@pytest.fixture
+def workspace(repo):
+    return Workspace(repo)
+
+
+# --- Root ---------------------------------------------------------------------
+
+
+def test_root_is_stored_resolved(repo, tmp_path):
+    link = tmp_path / "link-to-repo"
+    link.symlink_to(repo)
+    workspace = Workspace(link)
+    assert workspace.root == repo.resolve()
+    assert workspace.resolve("src/app.py") == repo.resolve() / "src" / "app.py"
+
+
+@pytest.mark.parametrize("name", ["missing", "README.md"])
+def test_unusable_root_is_a_programmer_error(repo, name):
+    with pytest.raises(ValueError) as excinfo:
+        Workspace(repo / name)
+    assert not isinstance(excinfo.value, PathError)
+
+
+# --- Allowed ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path, expected",
+    [
+        ("README.md", "README.md"),
+        ("src/pkg/mod.py", "src/pkg/mod.py"),
+        ("./src//app.py", "src/app.py"),
+        ("src/", "src"),
+        ("new/folder/file.py", "new/folder/file.py"),
+        (".", "."),
+        ("src\\pkg\\mod.py", "src/pkg/mod.py"),
+        (".gitignore", ".gitignore"),
+        (".github/workflows/ci.yml", ".github/workflows/ci.yml"),
+        ("notes..txt", "notes..txt"),
+    ],
+)
+def test_allowed_paths_resolve_and_round_trip(workspace, path, expected):
+    resolved = workspace.resolve(path)
+    assert resolved == workspace.root / expected
+    assert resolved.is_absolute()
+    assert workspace.relative(resolved) == expected
+    assert workspace.resolve(workspace.relative(resolved)) == resolved
+
+
+def test_symlinks_inside_the_repo_are_followed(repo, workspace):
+    (repo / "file-link").symlink_to(repo / "src" / "app.py")
+    (repo / "folder-link").symlink_to("src")
+    assert workspace.resolve("file-link") == workspace.root / "src" / "app.py"
+    assert (
+        workspace.resolve("folder-link/pkg/mod.py")
+        == workspace.root / "src" / "pkg" / "mod.py"
+    )
+
+
+# --- Blocked ------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "path, reason",
+    [
+        ("", "empty"),
+        (" \t\n", "empty"),
+        ("src/\0app.py", "NUL byte"),
+        ("/etc/passwd", "not relative"),
+        ("\\etc\\passwd", "not relative"),
+        ("~/x", "not relative"),
+        ("~root/x", "not relative"),
+        ("C:\\x", "not relative"),
+        ("c:/x", "not relative"),
+        ("C:x", "not relative"),
+        ("\\\\server\\share", "not relative"),
+        ("..", "leaves the repository"),
+        ("../x", "leaves the repository"),
+        ("..\\x", "leaves the repository"),
+        ("a/../../x", "leaves the repository"),
+        ("../repo/README.md", "leaves the repository"),
+        ("src/../x", "contains '..'"),
+        (".git", "off limits"),
+        (".git/config", "off limits"),
+        (".GIT/HEAD", "off limits"),
+        (".\\.git\\config", "off limits"),
+        ("vendor/lib/.Git/config", "off limits"),
+    ],
+)
+def test_blocked_paths(workspace, path, reason):
+    with pytest.raises(PathError, match=reason) as excinfo:
+        workspace.resolve(path)
+    message = str(excinfo.value)
+    assert "Use a path relative to the repo root, like 'src/app.py'." in message
+    if path.strip() and "\0" not in path:
+        assert f"'{path}'" in message
+
+
+def test_unencodable_path_gives_an_encodable_message(workspace):
+    with pytest.raises(PathError, match="not valid") as excinfo:
+        workspace.resolve("bad\ud800name")
+    assert "'bad?name'" in str(excinfo.value)
+
+
+def test_message_matches_the_documented_example(workspace):
+    with pytest.raises(PathError) as excinfo:
+        workspace.resolve("../x")
+    assert str(excinfo.value) == (
+        "Path '../x' leaves the repository. "
+        "Use a path relative to the repo root, like 'src/app.py'."
+    )
+
+
+def test_long_paths_are_shortened_in_messages(workspace):
+    with pytest.raises(PathError) as excinfo:
+        workspace.resolve("/" + "x" * 5000)
+    assert len(str(excinfo.value)) < 400
+
+
+def test_symlinks_leading_outside_are_blocked(repo, workspace, tmp_path):
+    outside = tmp_path / "outside"
+    (repo / "file-link").symlink_to(outside / "secret.txt")
+    (repo / "link").symlink_to(outside)
+    (repo / "relative-link").symlink_to("../outside")
+    (repo / "dangling").symlink_to(outside / "not-created-yet")
+    (repo / "chain-1").symlink_to("chain-2")
+    (repo / "chain-2").symlink_to("src/chain-3")
+    (repo / "src" / "chain-3").symlink_to(outside / "secret.txt")
+    for path in [
+        "file-link",
+        "link",
+        "link/secret.txt",
+        "link/new.txt",
+        "relative-link/secret.txt",
+        "dangling",
+        "chain-1",
+    ]:
+        with pytest.raises(PathError, match="symlink"):
+            workspace.resolve(path)
+
+
+def test_sibling_folder_with_the_same_prefix_is_outside(repo, workspace, tmp_path):
+    (tmp_path / "repo-secrets").mkdir()
+    (repo / "link").symlink_to(tmp_path / "repo-secrets")
+    with pytest.raises(PathError):
+        workspace.resolve("link/x")
+
+
+def test_git_is_blocked_through_symlinks(repo, workspace):
+    (repo / "internals").symlink_to(".git")
+    (repo / "sub").mkdir()
+    (repo / "sub" / ".git").symlink_to(repo / "src")
+    for path in ["internals/config", "sub/.git/app.py"]:
+        with pytest.raises(PathError, match="off limits"):
+            workspace.resolve(path)
+
+
+def test_symlink_loops_are_blocked(repo, workspace):
+    (repo / "a").symlink_to("b")
+    (repo / "b").symlink_to("a")
+    for path in ["a", "a/x.py"]:
+        with pytest.raises(PathError):
+            workspace.resolve(path)
+
+
+def test_path_error_is_a_tool_error():
+    assert issubclass(PathError, ToolError)
+
+
+def test_relative_rejects_paths_outside_the_root(workspace):
+    with pytest.raises(ValueError):
+        workspace.relative(Path("/etc/passwd"))

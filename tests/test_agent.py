@@ -20,6 +20,7 @@ from devloop.contracts import (
     UserMessage,
 )
 from devloop.fakes import FakeLLMClient
+from devloop.workspace import Workspace
 
 
 class ReadInput(BaseModel):
@@ -126,6 +127,20 @@ def test_tool_failures_are_reported_to_the_model(bad_call, expected):
     assert result.status == "completed"
     [tool_result] = client.requests[1].messages[-1].results
     assert tool_result == ToolResult(call_id="1", content=expected, is_error=True)
+
+
+def test_blocked_path_is_reported_to_the_model(tmp_path):
+    workspace = Workspace(tmp_path)
+    tool = Tool(
+        "read", "", ReadInput, lambda i: workspace.resolve(i.path).read_text()
+    )
+    client = FakeLLMClient([reply(call("1", path="../secret.txt")), DONE])
+    result = run_agent(client, "go", tools=[tool])
+
+    assert result.status == "completed"
+    [tool_result] = client.requests[1].messages[-1].results
+    assert tool_result.is_error
+    assert "'../secret.txt'" in tool_result.content
 
 
 def test_unexpected_tool_exception_aborts_the_run():
