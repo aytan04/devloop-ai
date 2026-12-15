@@ -193,3 +193,57 @@ class Runner(Protocol):
         RunnerError is raised only when the runner itself fails.
         """
         ...
+
+
+# --- Agent events -------------------------------------------------------------
+
+RunStatus = Literal["completed", "step_limit", "max_tokens", "refusal", "llm_error"]
+
+
+class RunStarted(_Model):
+    type: Literal["run_started"] = "run_started"
+    task: str
+
+
+class StepStarted(_Model):
+    """The model is about to be called. Steps are numbered from 1."""
+
+    type: Literal["step_started"] = "step_started"
+    step: int
+
+
+class ModelReplied(_Model):
+    type: Literal["model_replied"] = "model_replied"
+    step: int
+    response: LLMResponse
+
+
+class ToolStarted(_Model):
+    type: Literal["tool_started"] = "tool_started"
+    step: int
+    call: ToolCall
+
+
+class ToolFinished(_Model):
+    type: Literal["tool_finished"] = "tool_finished"
+    step: int
+    result: ToolResult
+
+
+class RunFinished(_Model):
+    """Always the last event, unless the run is aborted by an exception.
+
+    usage is the total for the run. error is set only for "llm_error".
+    """
+
+    type: Literal["run_finished"] = "run_finished"
+    status: RunStatus
+    steps: int
+    usage: Usage
+    error: str = ""
+
+
+Event = Annotated[
+    RunStarted | StepStarted | ModelReplied | ToolStarted | ToolFinished | RunFinished,
+    Field(discriminator="type"),
+]
