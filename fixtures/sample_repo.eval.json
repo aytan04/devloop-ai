@@ -1,0 +1,30 @@
+{
+  "repo": "sample_repo",
+  "test_command": "python -m pytest",
+  "expected_failures": [
+    {
+      "test": "tests/test_pagination.py::test_page_count_includes_partial_last_page",
+      "difficulty": "easy",
+      "fix_in": "shopcart/pagination.py",
+      "bug": "page_count rounds down, dropping a partial last page"
+    },
+    {
+      "test": "tests/test_cart.py::test_adding_same_product_accumulates_quantity",
+      "difficulty": "easy",
+      "fix_in": "shopcart/cart.py",
+      "bug": "Cart.add overwrites the existing quantity instead of adding to it"
+    },
+    {
+      "test": "tests/test_inventory.py::test_failed_reservation_leaves_stock_unchanged",
+      "difficulty": "medium",
+      "fix_in": "shopcart/inventory.py",
+      "bug": "reserve deducts earlier items before discovering a later one is out of stock"
+    },
+    {
+      "test": "tests/test_catalog.py::test_load_catalog_with_thousands_separator",
+      "difficulty": "medium",
+      "fix_in": "shopcart/money.py",
+      "bug": "parse_price treats the thousands separator as a decimal point; the failure surfaces in catalog"
+    }
+  ]
+}
