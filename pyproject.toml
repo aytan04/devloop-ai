@@ -1,0 +1,20 @@
+[project]
+name = "devloop-ai"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = ["pydantic>=2.12"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = ["devloop"]
+
+[tool.pytest.ini_options]
+# fixtures/sample_repo has tests that fail on purpose, so collect only tests/.
+testpaths = ["tests"]
+pythonpath = ["."]
