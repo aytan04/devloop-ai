@@ -7,15 +7,18 @@ from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.prompt import Confirm
+from rich.syntax import Syntax
 from rich.text import Text
 
 from devloop import __version__
 from devloop.agent import run_agent
 from devloop.contracts import LLMClient
+from devloop.edit_tools import Approve, make_edit_tools
 from devloop.gemini import GeminiClient
 from devloop.prompts import DEFAULT_SYSTEM_PROMPT
 from devloop.read_tools import make_read_tools
-from devloop.render import EventRenderer
+from devloop.render import EventRenderer, clean_text
 from devloop.workspace import Workspace
 
 _EXIT_CODES = {
@@ -41,6 +44,31 @@ app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
 def make_client(model: str) -> LLMClient:
     """Create the model client. Tests replace this with a fake."""
     return GeminiClient(model=model)
+
+
+def _make_approver(console: Console, renderer: EventRenderer) -> Approve:
+    """Return a function that shows a change and asks whether to apply it."""
+
+    def approve(summary: str, diff: str) -> bool:
+        renderer.close()  # A running spinner would draw over the question.
+        console.print(Text(clean_text(summary), "bold"))
+        # Wrap long lines, so that no part of the change is hidden.
+        console.print(
+            Syntax(
+                clean_text(diff) or "(empty file)",
+                "diff",
+                theme="ansi_dark",
+                background_color="default",
+                word_wrap=True,
+            )
+        )
+        try:
+            return Confirm.ask("Apply this change?", console=console, default=False)
+        except EOFError:
+            console.print("\nNo answer, so not applied. Use --yes to skip the question.")
+            return False
+
+    return approve
 
 
 def _print_version(value: bool) -> None:
@@ -92,19 +120,22 @@ def run(
         errors.print(Text(message, "red"))
         raise typer.Exit(_SETUP_ERROR) from None
 
+    console = Console()
     renderer = EventRenderer(
-        Console(),
+        console,
         verbose=verbose,
         repo=workspace.root,
         model=model,
         max_steps=max_steps,
         auto_approve=yes,
     )
+    approve = None if yes else _make_approver(console, renderer)
+    tools = [*make_read_tools(workspace), *make_edit_tools(workspace, approve)]
     try:
         result = run_agent(
             client,
             task,
-            tools=make_read_tools(workspace),
+            tools=tools,
             system=DEFAULT_SYSTEM_PROMPT,
             max_steps=max_steps,
             on_event=renderer,

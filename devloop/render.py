@@ -98,13 +98,14 @@ class EventRenderer:
             rows.append(("Repo", str(self._repo)))
         if self._model is not None:
             rows.append(("Model", self._model))
-        rows.append(("Mode", "auto-approve" if self._auto_approve else "read-only"))
+        mode = "auto-approve" if self._auto_approve else "asks before changes"
+        rows.append(("Mode", mode))
         if self._max_steps is not None:
             rows.append(("Max steps", str(self._max_steps)))
         self._console.print(Panel(_table(rows), title="devloop", border_style="blue"))
 
     def _reply(self, event: ModelReplied) -> None:
-        text = _clean(event.response.message.content)
+        text = clean_text(event.response.message.content)
         if text.strip():
             # Show link targets as text, so a link cannot hide where it goes.
             self._console.print(Markdown(text, hyperlinks=False))
@@ -114,7 +115,7 @@ class EventRenderer:
             )
 
     def _tool_result(self, result: ToolResult) -> None:
-        lines = _clean(result.content).rstrip("\n").split("\n")
+        lines = clean_text(result.content).rstrip("\n").split("\n")
         if lines == [""]:
             lines = ["(no output)"]
         hidden = 0 if self._verbose else max(0, len(lines) - PREVIEW_LINES)
@@ -155,7 +156,7 @@ def _table(rows: list[tuple[str, str]]) -> Table:
     table.add_column(style="bold", no_wrap=True)
     table.add_column(overflow="fold")
     for label, value in rows:
-        table.add_row(label, Text(_clean(value)))
+        table.add_row(label, Text(clean_text(value)))
     return table
 
 
@@ -164,7 +165,7 @@ def _format_call(call: ToolCall) -> str:
         f"{name}={_format_arg(value)}" for name, value in call.input.items()
     )
     # The model writes the names too, so keep them from breaking the line.
-    return _clean(f"{call.name}({args})").replace("\n", " ")
+    return clean_text(f"{call.name}({args})").replace("\n", " ")
 
 
 def _format_arg(value: JsonValue) -> str:
@@ -176,5 +177,6 @@ def _format_usage(usage: Usage) -> str:
     return f"{usage.input_tokens:,} in, {usage.output_tokens:,} out"
 
 
-def _clean(text: str) -> str:
+def clean_text(text: str) -> str:
+    """Replace control characters, so that untrusted text is safe to print."""
     return _CONTROL_CHARS.sub("�", text.replace("\r\n", "\n"))
