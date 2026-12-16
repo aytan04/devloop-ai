@@ -52,7 +52,7 @@ def numbered(count):
 
 
 @pytest.mark.parametrize(
-    "auto_approve, mode", [(False, "read-only"), (True, "auto-approve")]
+    "auto_approve, mode", [(False, "asks before changes"), (True, "auto-approve")]
 )
 def test_header(auto_approve, mode):
     output = render(

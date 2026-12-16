@@ -51,8 +51,8 @@ def use_client(monkeypatch):
     return use
 
 
-def invoke(*args):
-    return CliRunner().invoke(cli.app, [str(arg) for arg in args])
+def invoke(*args, input=None):
+    return CliRunner().invoke(cli.app, [str(arg) for arg in args], input=input)
 
 
 def test_help_lists_all_options():
@@ -88,7 +88,7 @@ def test_successful_run(repo, use_client):
 
     assert result.exit_code == 0, result.output
     assert "what is here?" in result.output
-    assert "read-only" in result.output
+    assert "asks before changes" in result.output
     assert "list_files" in result.output
     assert "README.md" in result.output
     assert "All finished here." in result.output
@@ -186,3 +186,51 @@ def test_ctrl_c_exits_130(repo, use_client):
     assert result.exit_code == 130
     assert "Interrupted" in result.output
     assert "Traceback" not in result.output
+
+
+EDIT = LLMResponse(
+    message=AssistantMessage(
+        tool_calls=(
+            ToolCall(
+                id="1",
+                name="edit_file",
+                input={
+                    "path": "README.md",
+                    "old_string": "# shopcart",
+                    "new_string": "# [red]new[/red] title " + "long " * 40 + "END",
+                },
+            ),
+        )
+    ),
+    stop_reason="tool_use",
+)
+
+
+@pytest.mark.parametrize(
+    "answer, applied",
+    [("y\n", True), ("n\n", False), ("\n", False), (None, False)],
+    ids=["yes", "no", "default", "no input"],
+)
+def test_changes_are_applied_only_when_approved(repo, use_client, answer, applied):
+    before = (repo / "README.md").read_text()
+    client = FakeLLMClient([EDIT, DONE])
+    use_client(client)
+    result = invoke("rename it", "-C", repo, input=answer)
+
+    assert result.exit_code == 0, result.output
+    assert "Edit README.md" in result.output
+    assert "-# shopcart" in result.output
+    assert "+# [red]new[/red] title" in result.output
+    assert "END" in result.output
+    assert "Apply this change?" in result.output
+    assert ("rejected this change" in result.output) != applied
+    after = (repo / "README.md").read_text()
+    assert after.startswith("# [red]new[/red] title") if applied else after == before
+
+
+def test_yes_applies_changes_without_asking(repo, use_client):
+    use_client(FakeLLMClient([EDIT, DONE]))
+    result = invoke("rename it", "-C", repo, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "Apply this change?" not in result.output
+    assert "new[/red] title" in (repo / "README.md").read_text()
