@@ -27,12 +27,21 @@ def workspace(repo):
     return Workspace(repo)
 
 
+def make_symlink(link, target):
+    """Create a symlink, or skip the test if this account may not."""
+    try:
+        link.symlink_to(target)
+    except OSError:
+        # Windows needs Developer Mode or admin rights for symlinks.
+        pytest.skip("cannot create symlinks on this system")
+
+
 # --- Root ---------------------------------------------------------------------
 
 
 def test_root_is_stored_resolved(repo, tmp_path):
     link = tmp_path / "link-to-repo"
-    link.symlink_to(repo)
+    make_symlink(link, repo)
     workspace = Workspace(link)
     assert workspace.root == repo.resolve()
     assert workspace.resolve("src/app.py") == repo.resolve() / "src" / "app.py"
@@ -72,8 +81,8 @@ def test_allowed_paths_resolve_and_round_trip(workspace, path, expected):
 
 
 def test_symlinks_inside_the_repo_are_followed(repo, workspace):
-    (repo / "file-link").symlink_to(repo / "src" / "app.py")
-    (repo / "folder-link").symlink_to("src")
+    make_symlink(repo / "file-link", repo / "src" / "app.py")
+    make_symlink(repo / "folder-link", "src")
     assert workspace.resolve("file-link") == workspace.root / "src" / "app.py"
     assert (
         workspace.resolve("folder-link/pkg/mod.py")
@@ -143,13 +152,13 @@ def test_long_paths_are_shortened_in_messages(workspace):
 
 def test_symlinks_leading_outside_are_blocked(repo, workspace, tmp_path):
     outside = tmp_path / "outside"
-    (repo / "file-link").symlink_to(outside / "secret.txt")
-    (repo / "link").symlink_to(outside)
-    (repo / "relative-link").symlink_to("../outside")
-    (repo / "dangling").symlink_to(outside / "not-created-yet")
-    (repo / "chain-1").symlink_to("chain-2")
-    (repo / "chain-2").symlink_to("src/chain-3")
-    (repo / "src" / "chain-3").symlink_to(outside / "secret.txt")
+    make_symlink(repo / "file-link", outside / "secret.txt")
+    make_symlink(repo / "link", outside)
+    make_symlink(repo / "relative-link", "../outside")
+    make_symlink(repo / "dangling", outside / "not-created-yet")
+    make_symlink(repo / "chain-1", "chain-2")
+    make_symlink(repo / "chain-2", "src/chain-3")
+    make_symlink(repo / "src" / "chain-3", outside / "secret.txt")
     for path in [
         "file-link",
         "link",
@@ -165,23 +174,23 @@ def test_symlinks_leading_outside_are_blocked(repo, workspace, tmp_path):
 
 def test_sibling_folder_with_the_same_prefix_is_outside(repo, workspace, tmp_path):
     (tmp_path / "repo-secrets").mkdir()
-    (repo / "link").symlink_to(tmp_path / "repo-secrets")
+    make_symlink(repo / "link", tmp_path / "repo-secrets")
     with pytest.raises(PathError):
         workspace.resolve("link/x")
 
 
 def test_git_is_blocked_through_symlinks(repo, workspace):
-    (repo / "internals").symlink_to(".git")
+    make_symlink(repo / "internals", ".git")
     (repo / "sub").mkdir()
-    (repo / "sub" / ".git").symlink_to(repo / "src")
+    make_symlink(repo / "sub" / ".git", repo / "src")
     for path in ["internals/config", "sub/.git/app.py"]:
         with pytest.raises(PathError, match="off limits"):
             workspace.resolve(path)
 
 
 def test_symlink_loops_are_blocked(repo, workspace):
-    (repo / "a").symlink_to("b")
-    (repo / "b").symlink_to("a")
+    make_symlink(repo / "a", "b")
+    make_symlink(repo / "b", "a")
     for path in ["a", "a/x.py"]:
         with pytest.raises(PathError):
             workspace.resolve(path)

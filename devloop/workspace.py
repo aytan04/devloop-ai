@@ -42,6 +42,12 @@ class Workspace:
         shown = path.encode("utf-8", "replace").decode("utf-8")
         if len(shown) > 200:
             shown = shown[:200] + "..."
+        # Windows would accept lone surrogates in a path. Reject them here, so
+        # every OS behaves the same.
+        try:
+            path.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise PathError(f"Path '{shown}' is not valid. {_ADVICE}") from exc
         normalized = path.replace("\\", "/")
         if normalized.startswith(("/", "~")) or re.match(r"[A-Za-z]:", normalized):
             raise PathError(f"Path '{shown}' is not relative. {_ADVICE}")
