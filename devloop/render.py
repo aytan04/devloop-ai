@@ -1,0 +1,180 @@
+"""Live terminal output for an agent run."""
+
+import re
+from pathlib import Path
+
+from pydantic import JsonValue
+from rich.console import Console, Group
+from rich.markdown import Markdown
+from rich.panel import Panel
+from rich.rule import Rule
+from rich.status import Status
+from rich.table import Table
+from rich.text import Text
+
+from devloop.contracts import (
+    Event,
+    ModelReplied,
+    RunFinished,
+    RunStarted,
+    StepStarted,
+    ToolCall,
+    ToolFinished,
+    ToolResult,
+    ToolStarted,
+    Usage,
+)
+
+PREVIEW_LINES = 6
+MAX_ARG_LENGTH = 60
+
+# Everything except tab and newline. Escape codes in a file could otherwise
+# clear the screen or change the terminal's settings.
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+_OUTCOMES = {
+    "completed": ("green", "Completed"),
+    "step_limit": ("yellow", "Stopped at the step limit"),
+    "max_tokens": ("yellow", "Stopped because the reply was too long"),
+    "refusal": ("yellow", "The model declined to answer"),
+    "llm_error": ("red", "The model call failed"),
+}
+
+
+class EventRenderer:
+    """Prints agent events as they happen. Pass it to run_agent as on_event.
+
+    Call close when the run is over, however it ended, to stop the spinner.
+    Text from the task, the model and tools is printed through Text, never as
+    Rich markup, so that text like [red] is shown as it is.
+    """
+
+    def __init__(
+        self,
+        console: Console,
+        *,
+        verbose: bool = False,
+        repo: Path | None = None,
+        model: str | None = None,
+        max_steps: int | None = None,
+        auto_approve: bool = False,
+    ):
+        self._console = console
+        self._verbose = verbose
+        self._repo = repo
+        self._model = model
+        self._max_steps = max_steps
+        self._auto_approve = auto_approve
+        self._spinner: Status | None = None
+
+    def __call__(self, event: Event) -> None:
+        match event:
+            case RunStarted():
+                self._header(event.task)
+            case StepStarted():
+                self._console.print(Rule(f"Step {event.step}"))
+                self._spinner = self._console.status("Thinking…")
+                self._spinner.start()
+            case ModelReplied():
+                self.close()
+                self._reply(event)
+            case ToolStarted():
+                self._console.print(Text(f"→ {_format_call(event.call)}", "cyan"))
+            case ToolFinished():
+                self._tool_result(event.result)
+            case RunFinished():
+                self.close()
+                self._summary(event)
+
+    def close(self) -> None:
+        """Stop the spinner if it is running. Safe to call more than once."""
+        if self._spinner is not None:
+            self._spinner.stop()
+            self._spinner = None
+
+    def _header(self, task: str) -> None:
+        rows = [("Task", task)]
+        if self._repo is not None:
+            rows.append(("Repo", str(self._repo)))
+        if self._model is not None:
+            rows.append(("Model", self._model))
+        rows.append(("Mode", "auto-approve" if self._auto_approve else "read-only"))
+        if self._max_steps is not None:
+            rows.append(("Max steps", str(self._max_steps)))
+        self._console.print(Panel(_table(rows), title="devloop", border_style="blue"))
+
+    def _reply(self, event: ModelReplied) -> None:
+        text = _clean(event.response.message.content)
+        if text.strip():
+            # Show link targets as text, so a link cannot hide where it goes.
+            self._console.print(Markdown(text, hyperlinks=False))
+        if self._verbose:
+            self._console.print(
+                Text(f"Tokens: {_format_usage(event.response.usage)}", "dim")
+            )
+
+    def _tool_result(self, result: ToolResult) -> None:
+        lines = _clean(result.content).rstrip("\n").split("\n")
+        if lines == [""]:
+            lines = ["(no output)"]
+        hidden = 0 if self._verbose else max(0, len(lines) - PREVIEW_LINES)
+        # Long lines are cut in a preview, but errors are always readable.
+        cut = not self._verbose and not result.is_error
+        output = Text("\n".join(lines[: len(lines) - hidden]), "dim")
+        if hidden:
+            noun = "line" if hidden == 1 else "lines"
+            output.append(f"\n… ({hidden} more {noun})")
+        if cut:
+            output.no_wrap = True
+            output.overflow = "ellipsis"
+        mark = Text("✗", "red") if result.is_error else Text("✓", "green")
+        grid = Table.grid(padding=(0, 1))
+        grid.add_column()
+        grid.add_column(overflow="ellipsis" if cut else "fold", no_wrap=cut)
+        grid.add_row(mark, output)
+        self._console.print(grid)
+
+    def _summary(self, event: RunFinished) -> None:
+        color, outcome = _OUTCOMES[event.status]
+        rows = [
+            ("Status", outcome),
+            ("Steps", str(event.steps)),
+            ("Tokens", _format_usage(event.usage)),
+        ]
+        if event.error:
+            rows.insert(1, ("Error", event.error))
+        body = _table(rows)
+        if event.status == "step_limit":
+            hint = Text("Hint: raise --max-steps or narrow the task", "yellow")
+            body = Group(body, hint)
+        self._console.print(Panel(body, title="Done", border_style=color))
+
+
+def _table(rows: list[tuple[str, str]]) -> Table:
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style="bold", no_wrap=True)
+    table.add_column(overflow="fold")
+    for label, value in rows:
+        table.add_row(label, Text(_clean(value)))
+    return table
+
+
+def _format_call(call: ToolCall) -> str:
+    args = ", ".join(
+        f"{name}={_format_arg(value)}" for name, value in call.input.items()
+    )
+    # The model writes the names too, so keep them from breaking the line.
+    return _clean(f"{call.name}({args})").replace("\n", " ")
+
+
+def _format_arg(value: JsonValue) -> str:
+    text = repr(value)
+    return text if len(text) <= MAX_ARG_LENGTH else text[: MAX_ARG_LENGTH - 1] + "…"
+
+
+def _format_usage(usage: Usage) -> str:
+    return f"{usage.input_tokens:,} in, {usage.output_tokens:,} out"
+
+
+def _clean(text: str) -> str:
+    return _CONTROL_CHARS.sub("�", text.replace("\r\n", "\n"))
