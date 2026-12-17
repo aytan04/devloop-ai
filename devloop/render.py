@@ -28,6 +28,9 @@ from devloop.contracts import (
 PREVIEW_LINES = 6
 MAX_ARG_LENGTH = 60
 
+# Tools whose result starts with a summary line, which is shown in bold.
+_SUMMARY_TOOLS = frozenset({"run_tests", "run_shell"})
+
 # Everything except tab and newline. Escape codes in a file could otherwise
 # clear the screen or change the terminal's settings.
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
@@ -58,6 +61,7 @@ class EventRenderer:
         model: str | None = None,
         max_steps: int | None = None,
         auto_approve: bool = False,
+        tests: str | None = None,
     ):
         self._console = console
         self._verbose = verbose
@@ -65,7 +69,10 @@ class EventRenderer:
         self._model = model
         self._max_steps = max_steps
         self._auto_approve = auto_approve
+        self._tests = tests
         self._spinner: Status | None = None
+        # Results only carry the call id, so remember which tool each call used.
+        self._tool_names: dict[str, str] = {}
 
     def __call__(self, event: Event) -> None:
         match event:
@@ -79,9 +86,11 @@ class EventRenderer:
                 self.close()
                 self._reply(event)
             case ToolStarted():
+                self._tool_names[event.call.id] = event.call.name
                 self._console.print(Text(f"→ {_format_call(event.call)}", "cyan"))
             case ToolFinished():
-                self._tool_result(event.result)
+                name = self._tool_names.pop(event.result.call_id, None)
+                self._tool_result(event.result, name)
             case RunFinished():
                 self.close()
                 self._summary(event)
@@ -100,6 +109,8 @@ class EventRenderer:
             rows.append(("Model", self._model))
         mode = "auto-approve" if self._auto_approve else "asks before changes"
         rows.append(("Mode", mode))
+        if self._tests is not None:
+            rows.append(("Tests", self._tests))
         if self._max_steps is not None:
             rows.append(("Max steps", str(self._max_steps)))
         self._console.print(Panel(_table(rows), title="devloop", border_style="blue"))
@@ -114,17 +125,25 @@ class EventRenderer:
                 Text(f"Tokens: {_format_usage(event.response.usage)}", "dim")
             )
 
-    def _tool_result(self, result: ToolResult) -> None:
+    def _tool_result(self, result: ToolResult, name: str | None = None) -> None:
         lines = clean_text(result.content).rstrip("\n").split("\n")
         if lines == [""]:
             lines = ["(no output)"]
+        output = Text()
+        if name in _SUMMARY_TOOLS and not result.is_error:
+            # The summary, like the exit code, is never hidden in the preview.
+            output.append(lines.pop(0), "bold")
+            while lines and not lines[0].strip():
+                lines.pop(0)
+            if lines:
+                output.append("\n")
         hidden = 0 if self._verbose else max(0, len(lines) - PREVIEW_LINES)
         # Long lines are cut in a preview, but errors are always readable.
         cut = not self._verbose and not result.is_error
-        output = Text("\n".join(lines[: len(lines) - hidden]), "dim")
+        output.append("\n".join(lines[: len(lines) - hidden]), "dim")
         if hidden:
             noun = "line" if hidden == 1 else "lines"
-            output.append(f"\n… ({hidden} more {noun})")
+            output.append(f"\n… ({hidden} more {noun})", "dim")
         if cut:
             output.no_wrap = True
             output.overflow = "ellipsis"
