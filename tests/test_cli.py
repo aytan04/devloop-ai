@@ -675,7 +675,8 @@ def test_system_prompt_describes_the_run(repo, use_client):
 
 
 def test_replans_are_shown(repo, use_client):
-    use_client(FakeLLMClient([PLAN, PLAN, PLAN, DONE]))
+    other = use_tool("update_plan", steps=[{"text": "Delete it", "status": "pending"}])
+    use_client(FakeLLMClient([PLAN, other, PLAN, PLAN, DONE]))
     assert "\nre-planned 2×\n" in invoke("go", "-C", repo).output
 
 

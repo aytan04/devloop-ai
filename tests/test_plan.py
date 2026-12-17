@@ -174,6 +174,31 @@ def test_failing_tests_need_a_new_plan_only_after_an_edit():
     assert state.replans == 1
 
 
+def test_status_updates_are_not_new_plans():
+    state = PlanState()
+    state.record_plan(UpdatePlanInput.model_validate(plan_input("pending", "pending")))
+    state.record_edit()
+    state.record_plan(UpdatePlanInput.model_validate(plan_input("done", "pending")))
+    assert state.steps[0].status == "done"
+    assert (state.edits_since_plan, state.replans) == (1, 0)
+
+    # Marking a step done must not hide that the edit left tests failing.
+    state.record_tests(FAILED)
+    assert state.needs_replan
+    # The same steps are accepted as the new plan when one is required.
+    state.record_plan(UpdatePlanInput.model_validate(plan_input("done", "pending")))
+    assert not state.needs_replan
+    assert (state.edits_since_plan, state.replans) == (0, 1)
+
+
+def test_changed_steps_are_a_new_plan():
+    state = PlanState()
+    state.record_plan(UpdatePlanInput.model_validate(plan_input("pending")))
+    state.record_edit()
+    state.record_plan(UpdatePlanInput.model_validate(plan_input("done", "pending")))
+    assert (state.edits_since_plan, state.replans) == (0, 1)
+
+
 def test_recording_runner_passes_everything_on(tmp_path):
     inner = FakeRunner([FAILED, RunnerError("no docker")])
     state = PlanState(has_plan=True, edits_since_plan=1)

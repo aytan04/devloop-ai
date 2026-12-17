@@ -69,8 +69,8 @@ class UpdatePlanInput(_PlanModel):
 class PlanState:
     """The current plan of one run, and whether the agent must make a new one.
 
-    replans counts every update after the first plan, including updates that
-    only change the status of steps.
+    An update that only changes the status of steps is not a new plan: it does
+    not count as a replan, and edits made before it still count.
     """
 
     steps: tuple[PlanStep, ...] = ()
@@ -80,9 +80,13 @@ class PlanState:
     replans: int = 0
 
     def record_plan(self, plan: UpdatePlanInput) -> None:
+        old_texts = [step.text for step in self.steps]
+        self.steps = tuple(plan.steps)
+        same_steps = [step.text for step in self.steps] == old_texts
+        if self.has_plan and same_steps and not self.needs_replan:
+            return
         if self.has_plan:
             self.replans += 1
-        self.steps = tuple(plan.steps)
         self.has_plan = True
         self.needs_replan = False
         self.edits_since_plan = 0
