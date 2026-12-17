@@ -24,6 +24,7 @@ from devloop.contracts import (
     ToolStarted,
     Usage,
 )
+from devloop.plan import PLAN_TOOL, UpdatePlanInput
 
 PREVIEW_LINES = 6
 MAX_ARG_LENGTH = 60
@@ -34,6 +35,12 @@ _SUMMARY_TOOLS = frozenset({"run_tests", "run_shell"})
 # Everything except tab and newline. Escape codes in a file could otherwise
 # clear the screen or change the terminal's settings.
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+
+_PLAN_MARKS = {
+    "done": ("✓", "green"),
+    "in_progress": ("▸", "bold"),
+    "pending": ("○", "dim"),
+}
 
 _OUTCOMES = {
     "completed": ("green", "Completed"),
@@ -71,8 +78,8 @@ class EventRenderer:
         self._auto_approve = auto_approve
         self._tests = tests
         self._spinner: Status | None = None
-        # Results only carry the call id, so remember which tool each call used.
-        self._tool_names: dict[str, str] = {}
+        # Results only carry the call id, so remember the calls.
+        self._calls: dict[str, ToolCall] = {}
 
     def __call__(self, event: Event) -> None:
         match event:
@@ -86,11 +93,17 @@ class EventRenderer:
                 self.close()
                 self._reply(event)
             case ToolStarted():
-                self._tool_names[event.call.id] = event.call.name
-                self._console.print(Text(f"→ {_format_call(event.call)}", "cyan"))
+                self._calls[event.call.id] = event.call
+                # The plan is shown in full once it has been stored.
+                is_plan = event.call.name == PLAN_TOOL
+                shown = PLAN_TOOL if is_plan else _format_call(event.call)
+                self._console.print(Text(f"→ {shown}", "cyan"))
             case ToolFinished():
-                name = self._tool_names.pop(event.result.call_id, None)
-                self._tool_result(event.result, name)
+                call = self._calls.pop(event.result.call_id, None)
+                if call and call.name == PLAN_TOOL and not event.result.is_error:
+                    self._plan(call)
+                else:
+                    self._tool_result(event.result, call.name if call else None)
             case RunFinished():
                 self.close()
                 self._summary(event)
@@ -124,6 +137,19 @@ class EventRenderer:
             self._console.print(
                 Text(f"Tokens: {_format_usage(event.response.usage)}", "dim")
             )
+
+    def _plan(self, call: ToolCall) -> None:
+        plan = UpdatePlanInput.model_validate(call.input)
+        grid = Table.grid(padding=(0, 1))
+        grid.add_column()
+        grid.add_column(overflow="fold")
+        for step in plan.steps:
+            mark, style = _PLAN_MARKS[step.status]
+            grid.add_row(Text(mark, style), Text(clean_text(step.text), style))
+        body = Group(grid, Text(clean_text(plan.note), "italic")) if plan.note else grid
+        self._console.print(
+            Panel(body, title="Plan", border_style="blue", expand=False)
+        )
 
     def _tool_result(self, result: ToolResult, name: str | None = None) -> None:
         lines = clean_text(result.content).rstrip("\n").split("\n")

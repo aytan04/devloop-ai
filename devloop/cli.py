@@ -18,11 +18,12 @@ from devloop import __version__
 from devloop.agent import run_agent
 from devloop.approval import Approver
 from devloop.config import ConfigError, load_config
-from devloop.contracts import LLMClient
+from devloop.contracts import LLMClient, Runner
 from devloop.edit_tools import make_edit_tools
 from devloop.gemini import GeminiClient
 from devloop.gitstate import GitStatus, git_status
-from devloop.prompts import DEFAULT_SYSTEM_PROMPT
+from devloop.plan import PlanState, RecordingRunner, guard_tools, make_plan_tool
+from devloop.prompts import PromptContext, build_system_prompt
 from devloop.read_tools import make_read_tools
 from devloop.render import EventRenderer, clean_text
 from devloop.runner import SubprocessRunner
@@ -104,6 +105,12 @@ def run(
             "from [tool.devloop] in pyproject.toml or .devloop.toml.",
         ),
     ] = None,
+    no_plan: Annotated[
+        bool,
+        typer.Option(
+            "--no-plan", help="Let the agent change files without making a plan."
+        ),
+    ] = False,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Show full tool output and token usage."),
@@ -153,22 +160,34 @@ def run(
         tests=config.test_command or "pytest (default)",
     )
     approver = None if yes else Approver(console, before_prompt=renderer.close)
-    runner = SubprocessRunner(config.test_command)
+    state = PlanState()
+    runner: Runner = SubprocessRunner(config.test_command)
+    if not no_plan:
+        runner = RecordingRunner(runner, state)
     tools = [
         *make_read_tools(workspace),
         *make_edit_tools(workspace, approver),
         *make_shell_tools(workspace, runner, config, approver),
     ]
+    if not no_plan:
+        tools = guard_tools([*tools, make_plan_tool(state)], state)
+    context = PromptContext.detect(
+        workspace.root,
+        test_command=config.test_command or "pytest (default)",
+        asks_approval=not yes,
+        max_steps=max_steps,
+        plan=not no_plan,
+    )
     try:
         result = run_agent(
             client,
             task,
             tools=tools,
-            system=DEFAULT_SYSTEM_PROMPT,
+            system=build_system_prompt(context),
             max_steps=max_steps,
             on_event=renderer,
         )
-        _print_outcome(console, workspace.root, before, approver)
+        _print_outcome(console, workspace.root, before, approver, state)
     except KeyboardInterrupt:
         renderer.close()
         errors.print("Interrupted")
@@ -176,7 +195,7 @@ def run(
     except Exception:
         # A crash can leave changes behind too.
         renderer.close()
-        _print_outcome(console, workspace.root, before, approver)
+        _print_outcome(console, workspace.root, before, approver, state)
         raise
     finally:
         renderer.close()
@@ -204,13 +223,22 @@ def _check_git_status(
 
 
 def _print_outcome(
-    console: Console, root: Path, before: GitStatus | None, approver: Approver | None
+    console: Console,
+    root: Path,
+    before: GitStatus | None,
+    approver: Approver | None,
+    state: PlanState,
 ) -> None:
-    """Print what was approved, and which files changed if root is in git."""
+    """Print what was approved and re-planned, and the changed files if in git."""
+    parts = []
     if approver is not None:
         counts = (approver.approved, approver.rejected, approver.auto_approved)
         if any(counts):
-            console.print("Approved {} · rejected {} · auto {}".format(*counts))
+            parts.append("Approved {} · rejected {} · auto {}".format(*counts))
+    if state.replans:
+        parts.append(f"re-planned {state.replans}×")
+    if parts:
+        console.print(" · ".join(parts))
     if before is None:
         return
     after = git_status(root)
