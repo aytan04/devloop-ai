@@ -148,7 +148,8 @@ def _edit_file(
     text = _normalize(original)
     starts = _find_matches(text, old, shown, replace_all=args.replace_all)
     updated = _replace(original, starts, len(old), new)
-    new_data = bom + _encode(updated, "new_string")
+    _check_text(new, "new_string")
+    new_data = _encode(updated, bom)
     if new_data == data:
         raise ToolError(
             "This edit would not change the file: no change. The file's final "
@@ -190,7 +191,8 @@ def _create_file(
     content = _normalize(args.content)
     if content and not content.endswith("\n"):
         content += "\n"
-    data = _encode(content, "content")
+    _check_text(content, "content")
+    data = _encode(content)
 
     if approve is not None:
         _ask(approve, f"Create {shown}", _diff("", content, shown, new_file=True))
@@ -452,16 +454,29 @@ def _decode(data: bytes, shown: str) -> tuple[str, bytes]:
         ) from exc
 
 
-def _encode(text: str, source: str) -> bytes:
+def _check_text(text: str, source: str) -> None:
+    """Refuse text from the model that cannot be written to a text file.
+
+    Only the model's text is checked: a NUL byte that a file already has, after
+    the part that is_binary looks at, must not stop it from being edited.
+    """
     if "\0" in text:
         raise ToolError(f"{source} contains a NUL byte. Only text can be written.")
     try:
-        data = text.encode("utf-8")
+        text.encode("utf-8")
     except UnicodeEncodeError as exc:
         raise ToolError(
             f"{source} contains characters that cannot be encoded as UTF-8 (lone "
             "surrogates). Remove them and try again."
         ) from exc
+
+
+def _encode(text: str, bom: bytes = b"") -> bytes:
+    """Return the bytes of a file, or raise ToolError if it would be too large.
+
+    Pass the model's part of text to _check_text first, so encoding cannot fail.
+    """
+    data = bom + text.encode("utf-8")
     if len(data) > MAX_FILE_BYTES:
         raise ToolError(
             f"The file would be too large: the limit is {megabytes(MAX_FILE_BYTES)}. "
