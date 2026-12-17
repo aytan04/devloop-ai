@@ -7,6 +7,7 @@ dependencies = [
     "pathspec>=0.12",
     "pydantic>=2.12",
     "rich>=14",
+    "tomli>=2; python_version < '3.11'",
     "typer>=0.16",
 ]
 

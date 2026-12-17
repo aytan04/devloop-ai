@@ -1,3 +1,4 @@
+import shlex
 import shutil
 import subprocess
 import sys
@@ -60,7 +61,7 @@ def test_help_lists_all_options():
     assert result.exit_code == 0
     for option in (
         *("--repo", "-C", "--model", "--max-steps", "--yes", "-y"),
-        *("--verbose", "-v", "--version", "DEVLOOP_MODEL"),
+        *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
     ):
         assert option in result.output
 
@@ -234,3 +235,101 @@ def test_yes_applies_changes_without_asking(repo, use_client):
     assert result.exit_code == 0, result.output
     assert "Apply this change?" not in result.output
     assert "new[/red] title" in (repo / "README.md").read_text()
+
+
+# --- Tests and commands -------------------------------------------------------
+
+PYTHON = (
+    subprocess.list2cmdline([sys.executable])
+    if sys.platform == "win32"
+    else shlex.quote(sys.executable)
+)
+
+
+def use_tool(name, **tool_input):
+    return LLMResponse(
+        message=AssistantMessage(
+            tool_calls=(ToolCall(id="1", name=name, input=tool_input),)
+        ),
+        stop_reason="tool_use",
+    )
+
+
+def tool_result(client):
+    """Return the result of the first tool call the client's script made."""
+    return client.requests[1].messages[-1].results[0]
+
+
+def test_tests_run_with_pytest_by_default(repo, use_client):
+    client = FakeLLMClient([use_tool("run_tests"), DONE])
+    use_client(client)
+    result = invoke("check", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    assert "pytest (default)" in result.output
+    report = tool_result(client).content
+    assert report.startswith("Tests: 15 passed, 4 failed")
+    # The summary is shown even though the report is longer than the preview.
+    assert "Tests: 15 passed, 4 failed" in result.output
+
+
+def test_test_cmd_option_is_used(repo, use_client):
+    command = f"{PYTHON} -c \"import sys; print('custom suite ran'); sys.exit(1)\""
+    client = FakeLLMClient([use_tool("run_tests"), DONE])
+    use_client(client)
+    result = invoke("check", "-C", repo, "--test-cmd", command)
+
+    assert result.exit_code == 0, result.output
+    assert "pytest (default)" not in result.output
+    report = tool_result(client).content
+    assert report.startswith("Tests: 0 passed, 1 failed")
+    assert "FAILED test_command" in report
+    assert "custom suite ran" in report
+
+
+def test_invalid_config_exits_2(repo, use_client):
+    models = use_client(FakeLLMClient([DONE]))
+    with (repo / "pyproject.toml").open("a") as file:
+        file.write('\n[tool.devloop]\ntest_timeout = "abc"\n')
+    result = invoke("go", "-C", repo)
+
+    assert result.exit_code == 2
+    assert "pyproject.toml" in result.output
+    assert "test_timeout" in result.output
+    assert "Traceback" not in result.output
+    assert models == []
+
+
+SHELL = use_tool(
+    "run_shell", command=f"{PYTHON} -c \"open('marker.txt', 'w').close()\""
+)
+
+
+@pytest.mark.parametrize(
+    "answer, ran",
+    [("y\n", True), ("n\n", False), (None, False)],
+    ids=["yes", "no", "no input"],
+)
+def test_commands_run_only_when_approved(repo, use_client, answer, ran):
+    client = FakeLLMClient([SHELL, DONE])
+    use_client(client)
+    result = invoke("make a marker", "-C", repo, input=answer)
+
+    assert result.exit_code == 0, result.output
+    assert "Run command in ." in result.output
+    assert "$ " in result.output and "marker.txt" in result.output
+    assert "Run this command?" in result.output
+    assert "Apply this change?" not in result.output
+    assert (repo / "marker.txt").exists() == ran
+    content = tool_result(client).content
+    assert content.startswith("Exit code: 0") if ran else "rejected" in content
+
+
+def test_yes_runs_commands_without_asking(repo, use_client):
+    use_client(FakeLLMClient([SHELL, DONE]))
+    result = invoke("make a marker", "-C", repo, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "Run this command?" not in result.output
+    assert "Exit code: 0" in result.output
+    assert (repo / "marker.txt").exists()

@@ -70,6 +70,13 @@ def test_header(auto_approve, mode):
     assert "Max steps  7" in output
 
 
+def test_header_shows_the_test_command():
+    assert "Tests  pytest (default)" in render(
+        RunStarted(task="go"), tests="pytest (default)"
+    )
+    assert "Tests" not in render(RunStarted(task="go"))
+
+
 def test_step_rule():
     assert "─ Step 3 ─" in render(StepStarted(step=3))
 
@@ -151,6 +158,45 @@ def test_preview_cuts_very_long_lines():
     output = render(finished("x" * 2000))
     assert output.count("\n") == 1
     assert "…" in output
+
+
+def render_styles(*events):
+    """Render with the styles as escape codes, to see what is bold."""
+    console = Console(record=True, width=100, color_system=None, file=io.StringIO())
+    renderer = EventRenderer(console)
+    for event in events:
+        renderer(event)
+    return console.export_text(styles=True)
+
+
+def started_tool(name):
+    return ToolStarted(step=1, call=ToolCall(id="1", name=name, input={}))
+
+
+@pytest.mark.parametrize("name", ["run_tests", "run_shell"])
+def test_summary_of_tests_and_commands_is_bold_and_always_shown(name):
+    events = [started_tool(name), finished("Exit code: 1 (0.2 s)\n\n" + numbered(20))]
+    output = render(*events)
+    assert "✓ Exit code: 1 (0.2 s)\n" in output
+    assert "line 6" in output
+    assert "line 7" not in output
+    assert "… (14 more lines)" in output
+    assert "\x1b[1mExit code: 1 (0.2 s)" in render_styles(*events)
+
+
+@pytest.mark.parametrize(
+    "events",
+    [
+        [started_tool("read_file"), finished("first\nsecond")],
+        [started_tool("run_shell"), finished("first\nsecond", is_error=True)],
+        [finished("first\nsecond")],
+    ],
+    ids=["other tool", "error", "unknown call"],
+)
+def test_other_results_have_no_bold_summary(events):
+    assert "\x1b[1m" not in render_styles(*events)
+    mark = "✗" if events[-1].result.is_error else "✓"
+    assert render(*events).split()[-3:] == [mark, "first", "second"]
 
 
 def test_verbose_shows_the_full_result():

@@ -13,12 +13,15 @@ from rich.text import Text
 
 from devloop import __version__
 from devloop.agent import run_agent
+from devloop.config import ConfigError, load_config
 from devloop.contracts import LLMClient
 from devloop.edit_tools import Approve, make_edit_tools
 from devloop.gemini import GeminiClient
 from devloop.prompts import DEFAULT_SYSTEM_PROMPT
 from devloop.read_tools import make_read_tools
 from devloop.render import EventRenderer, clean_text
+from devloop.runner import SubprocessRunner
+from devloop.shell_tools import make_shell_tools
 from devloop.workspace import Workspace
 
 _EXIT_CODES = {
@@ -47,25 +50,31 @@ def make_client(model: str) -> LLMClient:
 
 
 def _make_approver(console: Console, renderer: EventRenderer) -> Approve:
-    """Return a function that shows a change and asks whether to apply it."""
+    """Return a function that shows a change or command and asks whether to go on.
 
-    def approve(summary: str, diff: str) -> bool:
+    A detail that starts with "$ " is a command; anything else is a diff.
+    """
+
+    def approve(summary: str, detail: str) -> bool:
         renderer.close()  # A running spinner would draw over the question.
+        is_command = detail.startswith("$ ")
         console.print(Text(clean_text(summary), "bold"))
         # Wrap long lines, so that no part of the change is hidden.
         console.print(
             Syntax(
-                clean_text(diff) or "(empty file)",
-                "diff",
+                clean_text(detail) or "(empty file)",
+                "bash" if is_command else "diff",
                 theme="ansi_dark",
                 background_color="default",
                 word_wrap=True,
             )
         )
+        question = "Run this command?" if is_command else "Apply this change?"
         try:
-            return Confirm.ask("Apply this change?", console=console, default=False)
+            return Confirm.ask(question, console=console, default=False)
         except EOFError:
-            console.print("\nNo answer, so not applied. Use --yes to skip the question.")
+            result = "not run" if is_command else "not applied"
+            console.print(f"\nNo answer, so {result}. Use --yes to skip the question.")
             return False
 
     return approve
@@ -93,8 +102,17 @@ def run(
         int, typer.Option("--max-steps", min=1, max=100, help="Most model calls.")
     ] = 20,
     yes: Annotated[
-        bool, typer.Option("--yes", "-y", help="Approve changes without asking.")
+        bool,
+        typer.Option("--yes", "-y", help="Approve changes and commands without asking."),
     ] = False,
+    test_cmd: Annotated[
+        str | None,
+        typer.Option(
+            "--test-cmd",
+            help="Command that runs the tests. Default: pytest, or test_command "
+            "from [tool.devloop] in pyproject.toml or .devloop.toml.",
+        ),
+    ] = None,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Show full tool output and token usage."),
@@ -113,7 +131,12 @@ def run(
     errors = Console(stderr=True)
     try:
         workspace = Workspace(repo)
+        config = load_config(workspace.root, test_cmd)
         client = make_client(model)
+    except ConfigError as exc:
+        # Soft wrap, so a long file path is not broken in two.
+        errors.print(Text(f"Invalid configuration: {exc}", "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
     except ValueError as exc:
         has_key = bool(os.environ.get("GEMINI_API_KEY"))
         message = f"Could not start: {exc}" if has_key else _MISSING_KEY.rstrip()
@@ -128,9 +151,15 @@ def run(
         model=model,
         max_steps=max_steps,
         auto_approve=yes,
+        tests=config.test_command or "pytest (default)",
     )
     approve = None if yes else _make_approver(console, renderer)
-    tools = [*make_read_tools(workspace), *make_edit_tools(workspace, approve)]
+    runner = SubprocessRunner(config.test_command)
+    tools = [
+        *make_read_tools(workspace),
+        *make_edit_tools(workspace, approve),
+        *make_shell_tools(workspace, runner, config, approve),
+    ]
     try:
         result = run_agent(
             client,
