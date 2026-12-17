@@ -1,22 +1,27 @@
 """The devloop command."""
 
 import os
+import re
+import shlex
+import subprocess
 import sys
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
-from rich.prompt import Confirm
-from rich.syntax import Syntax
+from rich.panel import Panel
 from rich.text import Text
 
 from devloop import __version__
 from devloop.agent import run_agent
+from devloop.approval import Approver
 from devloop.config import ConfigError, load_config
 from devloop.contracts import LLMClient
-from devloop.edit_tools import Approve, make_edit_tools
+from devloop.edit_tools import make_edit_tools
 from devloop.gemini import GeminiClient
+from devloop.gitstate import GitStatus, git_status
 from devloop.prompts import DEFAULT_SYSTEM_PROMPT
 from devloop.read_tools import make_read_tools
 from devloop.render import EventRenderer, clean_text
@@ -34,6 +39,8 @@ _EXIT_CODES = {
 _SETUP_ERROR = 2
 _INTERRUPTED = 130
 
+_MAX_LISTED_FILES = 10
+
 _MISSING_KEY = """\
 GEMINI_API_KEY is not set.
   macOS/Linux:         export GEMINI_API_KEY=...
@@ -49,35 +56,12 @@ def make_client(model: str) -> LLMClient:
     return GeminiClient(model=model)
 
 
-def _make_approver(console: Console, renderer: EventRenderer) -> Approve:
-    """Return a function that shows a change or command and asks whether to go on.
-
-    A detail that starts with "$ " is a command; anything else is a diff.
-    """
-
-    def approve(summary: str, detail: str) -> bool:
-        renderer.close()  # A running spinner would draw over the question.
-        is_command = detail.startswith("$ ")
-        console.print(Text(clean_text(summary), "bold"))
-        # Wrap long lines, so that no part of the change is hidden.
-        console.print(
-            Syntax(
-                clean_text(detail) or "(empty file)",
-                "bash" if is_command else "diff",
-                theme="ansi_dark",
-                background_color="default",
-                word_wrap=True,
-            )
-        )
-        question = "Run this command?" if is_command else "Apply this change?"
-        try:
-            return Confirm.ask(question, console=console, default=False)
-        except EOFError:
-            result = "not run" if is_command else "not applied"
-            console.print(f"\nNo answer, so {result}. Use --yes to skip the question.")
-            return False
-
-    return approve
+def stdin_is_interactive() -> bool:
+    """Return whether someone can answer questions. Tests replace this."""
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):  # There is no stdin, or it is closed.
+        return False
 
 
 def _print_version(value: bool) -> None:
@@ -104,6 +88,13 @@ def run(
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Approve changes and commands without asking."),
+    ] = False,
+    allow_dirty: Annotated[
+        bool,
+        typer.Option(
+            "--allow-dirty",
+            help="Start even if the repository has uncommitted changes.",
+        ),
     ] = False,
     test_cmd: Annotated[
         str | None,
@@ -132,6 +123,14 @@ def run(
     try:
         workspace = Workspace(repo)
         config = load_config(workspace.root, test_cmd)
+        if not yes and not stdin_is_interactive():
+            message = (
+                "No terminal to ask for approval. Run in a terminal or pass --yes."
+            )
+            errors.print(Text(message, "red"))
+            raise typer.Exit(_SETUP_ERROR)
+        before = git_status(workspace.root)
+        _check_git_status(errors, before, allow_dirty)
         client = make_client(model)
     except ConfigError as exc:
         # Soft wrap, so a long file path is not broken in two.
@@ -153,12 +152,12 @@ def run(
         auto_approve=yes,
         tests=config.test_command or "pytest (default)",
     )
-    approve = None if yes else _make_approver(console, renderer)
+    approver = None if yes else Approver(console, before_prompt=renderer.close)
     runner = SubprocessRunner(config.test_command)
     tools = [
         *make_read_tools(workspace),
-        *make_edit_tools(workspace, approve),
-        *make_shell_tools(workspace, runner, config, approve),
+        *make_edit_tools(workspace, approver),
+        *make_shell_tools(workspace, runner, config, approver),
     ]
     try:
         result = run_agent(
@@ -169,13 +168,134 @@ def run(
             max_steps=max_steps,
             on_event=renderer,
         )
+        _print_outcome(console, workspace.root, before, approver)
     except KeyboardInterrupt:
         renderer.close()
         errors.print("Interrupted")
         raise typer.Exit(_INTERRUPTED) from None
+    except Exception:
+        # A crash can leave changes behind too.
+        renderer.close()
+        _print_outcome(console, workspace.root, before, approver)
+        raise
     finally:
         renderer.close()
     raise typer.Exit(_EXIT_CODES[result.status])
+
+
+def _check_git_status(
+    errors: Console, status: GitStatus | None, allow_dirty: bool
+) -> None:
+    """Warn if changes cannot be undone, and stop if the user's could get lost."""
+    if status is None:
+        message = "Not a git repository: changes cannot be undone with git."
+        errors.print(Text(message, "yellow"))
+    elif status.dirty and not allow_dirty:
+        dirty = [*status.changed, *status.untracked]
+        lines = ["The repository has uncommitted changes:", *_file_list(dirty)]
+        errors.print(Text("\n".join(lines), "red"), soft_wrap=True)
+        errors.print(
+            Text(
+                "Commit or stash them first (git stash -u), or pass --allow-dirty.",
+                "red",
+            )
+        )
+        raise typer.Exit(_SETUP_ERROR)
+
+
+def _print_outcome(
+    console: Console, root: Path, before: GitStatus | None, approver: Approver | None
+) -> None:
+    """Print what was approved, and which files changed if root is in git."""
+    if approver is not None:
+        counts = (approver.approved, approver.rejected, approver.auto_approved)
+        if any(counts):
+            console.print("Approved {} · rejected {} · auto {}".format(*counts))
+    if before is None:
+        return
+    after = git_status(root)
+    if after is None:
+        message = "Could not read the git status, so the changes are not listed."
+        console.print(Text(message, "yellow"))
+        return
+    _print_changes(console, root, before, after)
+
+
+def _print_changes(
+    console: Console, root: Path, before: GitStatus, after: GitStatus
+) -> None:
+    old = {*before.changed, *before.untracked}
+    changed = [path for path in after.changed if path not in old]
+    new = [path for path in after.untracked if path not in old]
+    committed = after.head != before.head
+    if committed:
+        # Committed changes are no longer in the status.
+        commits = f"log -p {before.head[:12]}..HEAD" if before.head else "log -p"
+        message = (
+            "Commits were made during this run, and their files are not listed here. "
+            f"Review: {_git_command(root, commits)}"
+        )
+        console.print(Text(message, "yellow"), soft_wrap=True)
+    if before.dirty:
+        message = (
+            "There were uncommitted changes before this run. Files that already had "
+            "changes are not listed here, even if this run changed them too."
+        )
+        console.print(Text(message, "yellow"))
+    if not changed and not new:
+        other = "other " if before.dirty or committed else ""
+        console.print(f"No {other}files were changed.")
+        console.print(Text("Files that git ignores are not checked.", "dim"))
+        return
+
+    names = [f"changed  {path}" for path in changed]
+    names += [f"new      {path}" for path in new]
+    console.print(
+        Panel(Text("\n".join(_file_list(names))), title="Changes", border_style="blue")
+    )
+    undo = []
+    if changed:
+        # Without --staged, git restore leaves changes that were added.
+        staged = not set(after.staged).isdisjoint(changed)
+        restore = "restore --staged --worktree" if staged else "restore"
+        undo.append(_git_command(root, restore, changed))
+    if new:
+        undo.append(_git_command(root, "clean -f", new))
+    # Outside the panel and never wrapped, so that they can be copied.
+    review = _git_command(root, "diff HEAD" if after.staged else "diff")
+    console.print(Text(f"Review: {review}"), soft_wrap=True)
+    console.print(Text(f"Undo: {' && '.join(undo)}"), soft_wrap=True)
+
+
+def _file_list(paths: Sequence[str]) -> list[str]:
+    shown = [f"  {clean_text(path)}" for path in paths[:_MAX_LISTED_FILES]]
+    hidden = len(paths) - len(shown)
+    return [*shown, f"  … and {hidden} more"] if hidden else shown
+
+
+def _git_command(root: Path, command: str, paths: Sequence[str] = ()) -> str:
+    """Return a git command line that is safe to copy into a shell."""
+    git = ["git"]
+    if Path.cwd() != root:
+        # The paths are relative to root. In another folder, the same names
+        # could be the user's own files.
+        git.append(f"-C {_quote(str(root))}")
+    if any(re.search(r"[*?\[\\]|^:", path) for path in paths):
+        # git would read a name like "[id].js" as a pattern for other files.
+        git.append("--literal-pathspecs")
+    git.append(command)
+    if any(path.startswith("-") for path in paths):
+        git.append("--")
+    git += [_quote(path) for path in paths[:_MAX_LISTED_FILES]]
+    if len(paths) > _MAX_LISTED_FILES:
+        git.append("…")
+    return clean_text(" ".join(git))
+
+
+def _quote(argument: str) -> str:
+    if sys.platform == "win32":
+        return subprocess.list2cmdline([argument])
+    return shlex.quote(argument)
 
 
 def main() -> None:

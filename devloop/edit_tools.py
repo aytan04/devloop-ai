@@ -30,8 +30,19 @@ from devloop.fileutil import (
 )
 from devloop.workspace import Workspace
 
-# Called with a summary and a unified diff before every write.
+# Called before every write with a summary and a unified diff, and before every
+# command with a summary and "$ " and the command. It returns whether to go on,
+# or raises Rejected to say what to do instead.
 Approve = Callable[[str, str], bool]
+
+
+class Rejected(Exception):
+    """Raised by an approver to reject a change, with optional feedback."""
+
+    def __init__(self, feedback: str | None = None):
+        super().__init__(feedback or "rejected")
+        self.feedback = feedback
+
 
 CONTEXT_LINES = 3
 MAX_SHOWN_LINES = 60
@@ -158,7 +169,7 @@ def _edit_file(
 
     new_text = _normalize(updated)
     if approve is not None:
-        _ask(approve, f"Edit {shown}", _diff(text, new_text, shown))
+        ask_approval(approve, f"Edit {shown}", _diff(text, new_text, shown))
         # The file may have been changed while the user was deciding.
         if resolve_path(workspace, args.path) != path or _changed(path, data):
             raise ToolError(
@@ -195,7 +206,8 @@ def _create_file(
     data = _encode(content)
 
     if approve is not None:
-        _ask(approve, f"Create {shown}", _diff("", content, shown, new_file=True))
+        diff = _diff("", content, shown, new_file=True)
+        ask_approval(approve, f"Create {shown}", diff)
         # Something else may have created the file while the user was deciding.
         if resolve_path(workspace, args.path) != path:
             raise ToolError(f"'{shown}' moved while waiting for approval. Try again.")
@@ -235,12 +247,27 @@ def _check_can_create(workspace: Workspace, path: Path, requested: str) -> None:
             )
 
 
-def _ask(approve: Approve, summary: str, diff: str) -> None:
-    if not approve(summary, diff):
+def ask_approval(approve: Approve, summary: str, detail: str) -> None:
+    """Return if the user approves the change or command, else raise ToolError."""
+    feedback = None
+    try:
+        if approve(summary, detail):
+            return
+    except Rejected as exc:
+        feedback = printable(exc.feedback or "").strip()
+    if feedback:
+        kind = "command" if detail.startswith("$ ") else "change"
         raise ToolError(
-            "The user rejected this change. Ask them what they want instead, or "
-            "try a different approach."
+            f'The user rejected this {kind} and said: "{feedback}". Follow their '
+            f"instruction; do not retry the same {kind}."
         )
+    raise ToolError(
+        "The user rejected this change. Ask them what they want instead, or "
+        "try a different approach."
+    )
+
+
+_ask = ask_approval  # The old name.
 
 
 # --- Matching -----------------------------------------------------------------

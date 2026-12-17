@@ -15,7 +15,7 @@ from devloop.contracts import (
     ToolCall,
     ToolResultsMessage,
 )
-from devloop.edit_tools import make_edit_tools
+from devloop.edit_tools import Rejected, make_edit_tools
 from devloop.fakes import FakeLLMClient
 from devloop.fileutil import MAX_FILE_BYTES
 from devloop.read_tools import make_read_tools
@@ -420,6 +420,32 @@ def test_rejected_changes_write_nothing(repo):
     ]:
         with pytest.raises(ToolError, match="^The user rejected this change. Ask"):
             call(name, **args)
+    assert snapshot(repo) == before
+
+
+@pytest.mark.parametrize(
+    "feedback, message",
+    [
+        (
+            "use the helper",
+            'The user rejected this change and said: "use the helper". Follow their '
+            "instruction; do not retry the same change.",
+        ),
+        # It must be possible to send the message to the model.
+        ("bad \udce9", 'The user rejected this change and said: "bad ?".'),
+        (None, "The user rejected this change. Ask them"),
+        ("  ", "The user rejected this change. Ask them"),
+    ],
+)
+def test_rejected_with_feedback(repo, feedback, message):
+    def approve(summary, diff):
+        raise Rejected(feedback)
+
+    call = caller(repo, approve)
+    before = snapshot(repo)
+    with pytest.raises(ToolError) as caught:
+        call("edit_file", path="src/app.py", old_string="x = 1", new_string="y")
+    assert str(caught.value).startswith(message)
     assert snapshot(repo) == before
 
 
