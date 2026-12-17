@@ -11,7 +11,7 @@ from pydantic import Field, create_model
 from devloop.agent import Tool, ToolError
 from devloop.config import MAX_SHELL_TIMEOUT, DevloopConfig
 from devloop.contracts import CaseResult, Runner, RunnerError, RunResult
-from devloop.edit_tools import Approve, _ask
+from devloop.edit_tools import Approve, ask_approval
 from devloop.fileutil import ToolInput, clip, count, display, printable, resolve_path
 from devloop.output import clip_chars, clip_output
 from devloop.process import ProcessError, run_command
@@ -291,7 +291,7 @@ def _run_shell(
                 "run it themselves if it is really needed."
             )
     if approve is not None:
-        _ask(
+        ask_approval(
             approve,
             f"Run command in {workspace.relative(workspace.root) or '.'}",
             "$ " + command,

@@ -19,7 +19,7 @@ from devloop.contracts import (
     ToolCall,
     ToolResultsMessage,
 )
-from devloop.edit_tools import make_edit_tools
+from devloop.edit_tools import Rejected, make_edit_tools
 from devloop.fakes import FakeLLMClient, FakeRunner
 from devloop.read_tools import make_read_tools
 from devloop.runner import SubprocessRunner
@@ -413,6 +413,20 @@ def test_approve_receives_the_command(repo):
     command = f'{PYTHON} -c "print(1)"'
     run_shell(repo, command, approve=lambda *args: seen.append(args) or True)
     assert seen == [("Run command in .", "$ " + command)]
+
+
+def test_rejected_command_with_feedback_is_not_run(repo):
+    def approve(summary, detail):
+        raise Rejected("use ruff instead")
+
+    command = f"{PYTHON} -c \"open('marker.txt', 'w').close()\""
+    with pytest.raises(ToolError) as caught:
+        run_shell(repo, command, approve=approve)
+    assert str(caught.value) == (
+        'The user rejected this command and said: "use ruff instead". Follow their '
+        "instruction; do not retry the same command."
+    )
+    assert not (repo / "marker.txt").exists()
 
 
 def test_rejected_command_is_not_run(repo):

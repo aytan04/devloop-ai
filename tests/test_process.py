@@ -237,3 +237,12 @@ def test_working_directory_is_used(tmp_path):
     (tmp_path / "sub").mkdir()
     result = python("import os; print(os.getcwd())", tmp_path / "sub")
     assert os.path.samefile(result.output.strip(), tmp_path / "sub")
+
+
+def test_raw_output_is_stdout_exactly_as_written(tmp_path):
+    code = (
+        "import sys; sys.stderr.write('warning'); "
+        "sys.stdout.buffer.write(b'a\\0Icon\\r\\0\\x1b[1mb\\r\\n')"
+    )
+    result = python(code, tmp_path, timeout=30, raw=True)
+    assert result.output == "a\0Icon\r\0\x1b[1mb\r\n"

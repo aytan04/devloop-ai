@@ -1,3 +1,4 @@
+import io
 import shlex
 import shutil
 import subprocess
@@ -31,10 +32,12 @@ def environment(monkeypatch):
     monkeypatch.setenv("COLUMNS", "100")
     for name in ("GEMINI_API_KEY", "DEVLOOP_MODEL", "FORCE_COLOR"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
 
 
 @pytest.fixture
 def repo(tmp_path):
+    """A copy of the sample repo that is not a git repository."""
     return shutil.copytree(PROJECT / "fixtures" / "sample_repo", tmp_path / "repo")
 
 
@@ -62,6 +65,7 @@ def test_help_lists_all_options():
     for option in (
         *("--repo", "-C", "--model", "--max-steps", "--yes", "-y"),
         *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
+        "--allow-dirty",
     ):
         assert option in result.output
 
@@ -333,3 +337,278 @@ def test_yes_runs_commands_without_asking(repo, use_client):
     assert "Run this command?" not in result.output
     assert "Exit code: 0" in result.output
     assert (repo / "marker.txt").exists()
+
+
+# --- Approval answers ---------------------------------------------------------
+
+
+def edit(old, new, path="README.md"):
+    return use_tool("edit_file", path=path, old_string=old, new_string=new)
+
+
+def test_always_asks_only_once(repo, use_client):
+    use_client(
+        FakeLLMClient([edit("# shopcart", "# one"), edit("# one", "# two"), DONE])
+    )
+    result = invoke("go", "-C", repo, input="a\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Apply this change?") == 1
+    assert "auto-approved (always)" in result.output
+    assert "Approved 1 · rejected 0 · auto 1" in result.output
+    assert (repo / "README.md").read_text().startswith("# two")
+
+
+def test_feedback_reaches_the_model(repo, use_client):
+    before = (repo / "README.md").read_text()
+    client = FakeLLMClient([EDIT, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, input="f\nuse a shorter title\n")
+
+    assert result.exit_code == 0, result.output
+    assert tool_result(client).is_error
+    assert 'said: "use a shorter title"' in tool_result(client).content
+    assert "Approved 0 · rejected 1 · auto 0" in result.output
+    assert (repo / "README.md").read_text() == before
+
+
+def test_counts_are_not_shown_if_nothing_was_asked(repo, use_client):
+    use_client(FakeLLMClient([LIST, DONE]))
+    assert "Approved" not in invoke("go", "-C", repo).output
+
+
+def test_no_terminal_exits_2_without_yes(repo, use_client, monkeypatch):
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
+    models = use_client(FakeLLMClient([EDIT, DONE]))
+    result = invoke("go", "-C", repo)
+    assert result.exit_code == 2
+    assert "No terminal to ask for approval" in result.output
+    assert models == []
+
+    result = invoke("go", "-C", repo, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "new[/red] title" in (repo / "README.md").read_text()
+
+
+def test_stdin_is_interactive(monkeypatch):
+    monkeypatch.undo()  # The fixture above replaces the function.
+    closed = io.StringIO()
+    closed.close()
+    for stdin in (None, closed, io.StringIO()):
+        monkeypatch.setattr(sys, "stdin", stdin)
+        assert cli.stdin_is_interactive() is False
+    terminal = io.StringIO()
+    terminal.isatty = lambda: True
+    monkeypatch.setattr(sys, "stdin", terminal)
+    assert cli.stdin_is_interactive() is True
+
+
+# --- Git ----------------------------------------------------------------------
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, encoding="utf-8"
+    ).stdout
+
+
+@pytest.fixture
+def git_repo(repo):
+    """The sample repo with everything committed."""
+    git(repo, "init")
+    for name, value in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ]:
+        git(repo, "config", name, value)
+    (repo / ".gitignore").write_text("__pycache__/\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "start")
+    return repo
+
+
+def undo_command(output):
+    line = next(line for line in output.splitlines() if line.startswith("Undo: "))
+    return line.removeprefix("Undo: ")
+
+
+def test_without_git_warns_and_runs(repo, use_client):
+    use_client(FakeLLMClient([EDIT, DONE]))
+    result = invoke("go", "-C", repo, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "Not a git repository: changes cannot be undone with git." in result.output
+    assert "Changes" not in result.output
+
+
+@needs_git
+@pytest.mark.parametrize("option", [(), ("--yes",)])
+def test_dirty_repo_exits_2(git_repo, use_client, option):
+    (git_repo / "README.md").write_text("mine")
+    for number in range(12):
+        (git_repo / f"new{number:02}.txt").write_text("mine")
+    models = use_client(FakeLLMClient([DONE]))
+    result = invoke("go", "-C", git_repo, *option)
+
+    assert result.exit_code == 2
+    assert "README.md" in result.output
+    assert "new08.txt" in result.output
+    assert "new09.txt" not in result.output
+    assert "… and 3 more" in result.output
+    assert "--allow-dirty" in result.output
+    assert models == []
+
+
+@needs_git
+def test_allow_dirty_keeps_the_users_files_out_of_the_undo_command(
+    git_repo, use_client
+):
+    (git_repo / "pyproject.toml").write_text("# mine\n")
+    (git_repo / "mine.txt").write_text("mine")
+    use_client(
+        FakeLLMClient([EDIT, use_tool("create_file", path="a.py", content="1"), DONE])
+    )
+    result = invoke("go", "-C", git_repo, "--allow-dirty", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "uncommitted changes before this run" in result.output
+    assert "changed  README.md" in result.output
+    assert "new      a.py" in result.output
+    assert "mine.txt" not in result.output
+    assert "pyproject.toml" not in result.output
+
+
+@needs_git
+def test_changes_are_listed_and_the_undo_command_works(git_repo, use_client):
+    # git would read the names in brackets as patterns that match i.py and j.py.
+    for name in ("i.py", "[i].py", "a file.py", "-x.py"):
+        (git_repo / name).write_text("old\n")
+    git(git_repo, "add", ".")
+    git(git_repo, "commit", "-m", "more")
+    use_client(
+        FakeLLMClient(
+            [
+                edit("old", "new", "[i].py"),
+                edit("old", "new", "a file.py"),
+                edit("old", "new", "-x.py"),
+                use_tool("create_file", path="deep/er/[j].py", content="1"),
+                DONE,
+            ]
+        )
+    )
+    result = invoke("go", "-C", git_repo, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "Changes" in result.output
+    assert "changed  a file.py" in result.output
+    assert "new      deep/er/[j].py" in result.output
+    assert "Review: git -C" in result.output
+
+    # Changes the user makes afterwards must survive the undo.
+    (git_repo / "i.py").write_text("mine\n")
+    (git_repo / "deep/er/j.py").write_text("mine\n")
+    subprocess.run(undo_command(result.output), shell=True, check=True)
+    assert git(git_repo, "status", "--short", "-uall").split("\n") == [
+        " M i.py",
+        "?? deep/er/j.py",
+        "",
+    ]
+
+
+@needs_git
+def test_commands_are_short_in_the_current_folder(git_repo, use_client, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    use_client(
+        FakeLLMClient([EDIT, use_tool("create_file", path="a.py", content="1"), DONE])
+    )
+    output = invoke("go", "--yes").output
+    assert "Review: git diff\n" in output
+    assert "Undo: git restore README.md && git clean -f a.py\n" in output
+
+
+@needs_git
+def test_undo_includes_staged_changes(git_repo, use_client, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    use_client(
+        FakeLLMClient(
+            [use_tool("run_shell", command="git mv README.md docs.md"), DONE]
+        )
+    )
+    output = invoke("go", "--yes").output
+    assert "Review: git diff HEAD\n" in output
+    subprocess.run(undo_command(output), shell=True, check=True)
+    assert git(git_repo, "status", "--short") == ""
+
+
+@needs_git
+def test_long_lists_are_cut(git_repo, use_client):
+    calls = [
+        use_tool("create_file", path=f"new{n:02}.txt", content="1") for n in range(12)
+    ]
+    use_client(FakeLLMClient([*calls, DONE]))
+    output = invoke("go", "-C", git_repo, "--yes").output
+    assert "… and 2 more" in output
+    assert "new09.txt …\n" in output
+    assert "new      new10.txt" not in output
+
+
+@needs_git
+def test_no_changes(git_repo, use_client):
+    use_client(FakeLLMClient([LIST, DONE]))
+    result = invoke("go", "-C", git_repo)
+    assert result.exit_code == 0, result.output
+    assert "No files were changed." in result.output
+    assert "Undo" not in result.output
+
+
+@needs_git
+def test_commits_made_during_the_run_are_reported(git_repo, use_client):
+    use_client(
+        FakeLLMClient(
+            [EDIT, use_tool("run_shell", command="git commit -am agent"), DONE]
+        )
+    )
+    output = invoke("go", "-C", git_repo, "--yes").output
+    assert "Commits were made during this run" in output
+    assert "No files were changed." not in output
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "last, exit_code", [(LIST, 1), (LLMError("503: overloaded"), 2)]
+)
+def test_changes_are_shown_after_a_failed_run(git_repo, use_client, last, exit_code):
+    use_client(FakeLLMClient([EDIT, last]))
+    result = invoke("go", "-C", git_repo, "--yes", "--max-steps", 2)
+    assert result.exit_code == exit_code
+    assert "changed  README.md" in result.output
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "error, shown", [(RuntimeError("bug"), True), (KeyboardInterrupt(), False)]
+)
+def test_changes_after_a_crash_but_not_after_ctrl_c(git_repo, use_client, error, shown):
+    class Client:
+        replies = iter([EDIT])
+
+        def complete(self, request):
+            for reply in self.replies:
+                return reply
+            raise error
+
+    use_client(Client())
+    result = invoke("go", "-C", git_repo, "--yes")
+    assert ("changed  README.md" in result.output) == shown
+    assert result.exit_code == (1 if shown else 130)
+
+
+@needs_git
+def test_dirty_check_comes_before_the_api_key(git_repo):
+    (git_repo / "README.md").write_text("mine")
+    result = invoke("go", "-C", git_repo)
+    assert result.exit_code == 2
+    assert "README.md" in result.output
+    assert "GEMINI_API_KEY" not in result.output
