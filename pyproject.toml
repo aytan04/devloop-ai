@@ -1,8 +1,17 @@
 [project]
 name = "devloop-ai"
-version = "0.1.0"
+dynamic = ["version"]
 requires-python = ">=3.10"
-dependencies = ["google-genai>=3.9", "pathspec>=0.12", "pydantic>=2.12"]
+dependencies = [
+    "google-genai>=3.9",
+    "pathspec>=0.12",
+    "pydantic>=2.12",
+    "rich>=14",
+    "typer>=0.16",
+]
+
+[project.scripts]
+devloop = "devloop.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=8"]
@@ -13,6 +22,9 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
 packages = ["devloop"]
+
+[tool.setuptools.dynamic]
+version = { attr = "devloop.__version__" }
 
 [tool.pytest.ini_options]
 # fixtures/sample_repo has tests that fail on purpose, so collect only tests/.

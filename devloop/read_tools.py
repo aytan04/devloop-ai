@@ -9,20 +9,30 @@ from functools import partial
 from pathlib import Path
 
 import pathspec
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import Field
 
 from devloop.agent import Tool, ToolError
+from devloop.fileutil import (
+    MAX_FILE_BYTES,
+    MAX_LINE_LENGTH,
+    ToolInput,
+    clip,
+    count,
+    display,
+    is_binary,
+    megabytes,
+    numbered_line,
+    printable,
+    reason,
+    resolve_path,
+    split_lines,
+)
 from devloop.workspace import PathError, Workspace
 
-MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_LINES = 400
 MAX_READ_CHARS = 40_000
-MAX_LINE_LENGTH = 2_000
 MAX_MATCH_LENGTH = 200
 GIT_TIMEOUT_SECONDS = 10
-
-# A NUL byte this early means the file is binary.
-_BINARY_CHECK_BYTES = 8 * 1024
 
 # Folders the os.walk fallback never enters. git needs no such list, because
 # it follows the repo's .gitignore files.
@@ -40,14 +50,7 @@ _SKIPPED_DIRS = frozenset(
 )
 
 
-class _Input(BaseModel):
-    # Unknown arguments are rejected, so the model learns they did nothing.
-    # The input models have no docstrings because pydantic would put them in
-    # the schema that the model sees.
-    model_config = ConfigDict(extra="forbid")
-
-
-class ReadFileInput(_Input):
+class ReadFileInput(ToolInput):
     path: str = Field(
         description="Path of the file, relative to the repo root, like 'src/app.py'."
     )
@@ -60,7 +63,7 @@ class ReadFileInput(_Input):
     )
 
 
-class ListFilesInput(_Input):
+class ListFilesInput(ToolInput):
     path: str = Field(
         default=".",
         description="Directory to list, relative to the repo root. '.' is the whole repo.",
@@ -77,7 +80,7 @@ class ListFilesInput(_Input):
     )
 
 
-class SearchInput(_Input):
+class SearchInput(ToolInput):
     pattern: str = Field(
         min_length=1,
         description=(
@@ -120,7 +123,7 @@ def make_read_tools(workspace: Workspace) -> list[Tool]:
                 f"than {MAX_LINE_LENGTH} characters short with '…'. Always ends "
                 "with a footer in square brackets that says whether the file "
                 "ended or how to read more. Binary files and files over "
-                f"{_megabytes(MAX_FILE_BYTES)} cannot be read."
+                f"{megabytes(MAX_FILE_BYTES)} cannot be read."
             ),
             input_model=ReadFileInput,
             run=partial(_read_file, workspace),
@@ -144,7 +147,7 @@ def make_read_tools(workspace: Workspace) -> list[Tool]:
                 "text', with the text trimmed; to see the lines around a "
                 "match, use read_file with start_line. Searches every file "
                 "under a directory, or a single file. Binary files, files over "
-                f"{_megabytes(MAX_FILE_BYTES)} and files ignored by .gitignore "
+                f"{megabytes(MAX_FILE_BYTES)} and files ignored by .gitignore "
                 "are skipped."
             ),
             input_model=SearchInput,
@@ -157,8 +160,8 @@ def make_read_tools(workspace: Workspace) -> list[Tool]:
 
 
 def _read_file(workspace: Workspace, args: ReadFileInput) -> str:
-    path = _resolve(workspace, args.path)
-    shown = _display(workspace, path)
+    path = resolve_path(workspace, args.path)
+    shown = display(workspace, path)
     if not path.exists():
         raise _not_found(workspace, path, args.path)
     if path.is_dir():
@@ -176,28 +179,28 @@ def _read_file(workspace: Workspace, args: ReadFileInput) -> str:
             "Use an end_line at or after start_line, or leave it out."
         )
 
-    lines = _split_lines(_read_text(path, shown))
+    lines = split_lines(_read_text(path, shown))
     if not lines:
         return "[empty file]"
     total = len(lines)
     if args.start_line > total:
         raise ToolError(
             f"start_line {args.start_line} is past the end of '{shown}', which "
-            f"has {_count(total, 'line', 'lines')}. "
+            f"has {count(total, 'line', 'lines')}. "
             f"Use a start_line from 1 to {total}."
         )
     end = total if args.end_line is None else min(args.end_line, total)
     numbered: list[str] = []
     size = 0
     for number in range(args.start_line, end + 1):
-        entry = f"{number:>5}| {_clip(lines[number - 1], MAX_LINE_LENGTH)}"
+        entry = numbered_line(number, lines[number - 1])
         size += len(entry) + 1
         if len(numbered) == MAX_LINES or (numbered and size > MAX_READ_CHARS):
             break
         numbered.append(entry)
     last = args.start_line + len(numbered) - 1
     if last == total:
-        footer = f"[end of file, {_count(total, 'line', 'lines')}]"
+        footer = f"[end of file, {count(total, 'line', 'lines')}]"
     else:
         footer = (
             f"[lines {args.start_line}-{last} of {total}. "
@@ -207,8 +210,8 @@ def _read_file(workspace: Workspace, args: ReadFileInput) -> str:
 
 
 def _list_files(workspace: Workspace, args: ListFilesInput) -> str:
-    directory = _resolve(workspace, args.path)
-    shown = _display(workspace, directory)
+    directory = resolve_path(workspace, args.path)
+    shown = display(workspace, directory)
     if not directory.exists():
         raise _not_found(workspace, directory, args.path)
     if not directory.is_dir():
@@ -220,14 +223,14 @@ def _list_files(workspace: Workspace, args: ListFilesInput) -> str:
     if args.pattern is not None:
         files = [name for name in files if _glob_match(name, args.pattern)]
         if not files:
-            return f"No files under '{shown}' match '{_printable(args.pattern)}'."
+            return f"No files under '{shown}' match '{printable(args.pattern)}'."
     if not files:
         return f"There are no files under '{shown}'."
-    lines = [_printable(name) for name in files[: args.max_results]]
+    lines = [printable(name) for name in files[: args.max_results]]
     hidden = len(files) - len(lines)
     if hidden:
         lines.append(
-            f"... {_count(hidden, 'more file', 'more files')} not shown. "
+            f"... {count(hidden, 'more file', 'more files')} not shown. "
             "Narrow it with path or pattern."
         )
     return "\n".join(lines)
@@ -242,8 +245,8 @@ def _search(workspace: Workspace, args: SearchInput) -> str:
             "backslash before special characters such as ( [ . * to match "
             "them as text."
         ) from exc
-    target = _resolve(workspace, args.path)
-    shown = _display(workspace, target)
+    target = resolve_path(workspace, args.path)
+    shown = display(workspace, target)
     if not target.exists():
         raise _not_found(workspace, target, args.path)
     single_file = target.is_file()
@@ -262,25 +265,25 @@ def _search(workspace: Workspace, args: SearchInput) -> str:
     matches: list[str] = []
     total = 0
     for name in names:
-        label = _printable(name)
+        label = printable(name)
         try:
-            text = _read_text(_resolve(workspace, name), label)
+            text = _read_text(resolve_path(workspace, name), label)
         except ToolError:
             if single_file:
                 raise
             continue  # Binary, too large or unreadable.
-        for number, line in enumerate(_split_lines(text), start=1):
+        for number, line in enumerate(split_lines(text), start=1):
             if regex.search(line):
                 total += 1
                 if len(matches) < args.max_results:
-                    snippet = _clip(line.strip(), MAX_MATCH_LENGTH)
+                    snippet = clip(line.strip(), MAX_MATCH_LENGTH)
                     matches.append(f"{label}:{number}: {snippet}")
     if not matches:
-        return f"No matches for '{_printable(args.pattern)}' in '{shown}'."
+        return f"No matches for '{printable(args.pattern)}' in '{shown}'."
     hidden = total - len(matches)
     if hidden:
         matches.append(
-            f"... {_count(hidden, 'more match', 'more matches')} not shown. "
+            f"... {count(hidden, 'more match', 'more matches')} not shown. "
             "Narrow it with a more specific pattern, path or glob."
         )
     return "\n".join(matches)
@@ -386,21 +389,6 @@ def _glob_match(name: str, pattern: str) -> bool:
 # --- Helpers ------------------------------------------------------------------
 
 
-def _resolve(workspace: Workspace, path: str) -> Path:
-    """Pass a path through workspace.resolve.
-
-    Checking the path can touch a folder the agent may not access. That is
-    reported to the model instead of aborting the run.
-    """
-    try:
-        return workspace.resolve(path)
-    except OSError as exc:
-        raise ToolError(
-            f"Could not access '{_clip(_printable(path), 200)}': {_reason(exc)}. "
-            "Use another path."
-        ) from exc
-
-
 def _read_text(path: Path, shown: str) -> str:
     """Return the text of a file, or raise ToolError if it is too large or binary."""
     try:
@@ -408,35 +396,24 @@ def _read_text(path: Path, shown: str) -> str:
         if size > MAX_FILE_BYTES:
             raise ToolError(
                 f"'{shown}' is too large to show ({size / 2**20:.1f} MB, "
-                f"the limit is {_megabytes(MAX_FILE_BYTES)}). "
+                f"the limit is {megabytes(MAX_FILE_BYTES)}). "
                 "Read a smaller file instead."
             )
         data = path.read_bytes()
     except OSError as exc:
         raise ToolError(
-            f"Could not read '{shown}': {_reason(exc)}. Try another file."
+            f"Could not read '{shown}': {reason(exc)}. Try another file."
         ) from exc
-    if b"\0" in data[:_BINARY_CHECK_BYTES]:
+    if is_binary(data):
         raise ToolError(
             f"'{shown}' is a binary file, cannot show. Pick a text file instead."
         )
     return data.decode("utf-8", errors="replace")
 
 
-def _split_lines(text: str) -> list[str]:
-    """Split text into lines the way Python reads source code.
-
-    Lines end at a newline, CRLF or a lone CR, so line numbers match tracebacks.
-    """
-    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    if lines[-1] == "":
-        lines.pop()
-    return lines
-
-
 def _not_found(workspace: Workspace, path: Path, requested: str) -> ToolError:
     """The error for a missing path, naming the nearest directory to list."""
-    shown = _display(workspace, path)
+    shown = display(workspace, path)
     if "*" in requested or "?" in requested:
         return ToolError(
             f"'{shown}' does not exist. Wildcards do not work in path; to find "
@@ -448,32 +425,5 @@ def _not_found(workspace: Workspace, path: Path, requested: str) -> ToolError:
     )
     return ToolError(
         f"'{shown}' does not exist. Use list_files on "
-        f"'{_display(workspace, parent)}' to see what is there."
+        f"'{display(workspace, parent)}' to see what is there."
     )
-
-
-def _display(workspace: Workspace, path: Path) -> str:
-    """Return a path inside the workspace in the repo-relative form the model uses."""
-    return _printable(workspace.relative(path))
-
-
-def _printable(text: str) -> str:
-    # Undecodable file names hold lone surrogates, which cannot be encoded.
-    return text.encode("utf-8", "replace").decode("utf-8")
-
-
-def _clip(text: str, limit: int) -> str:
-    return text if len(text) <= limit else text[:limit] + "…"
-
-
-def _count(number: int, singular: str, plural: str) -> str:
-    return f"{number} {singular if number == 1 else plural}"
-
-
-def _megabytes(size: int) -> str:
-    return f"{size / 2**20:g} MB"
-
-
-def _reason(exc: OSError) -> str:
-    # strerror leaves out the absolute path that str(exc) would include.
-    return exc.strerror or type(exc).__name__
