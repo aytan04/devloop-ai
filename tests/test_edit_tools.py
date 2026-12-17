@@ -265,6 +265,14 @@ def test_invalid_utf8_binary_and_large_files(repo, app, edit):
     check_refused(repo, edit, "too large", "x = 1", "x = 2")
 
 
+def test_nul_byte_late_in_a_text_file_does_not_block_edits(app, call, edit):
+    tail = b"#" * 10_000 + b"\0\n"
+    app.write_bytes(b"x = 1\n" + tail)
+    call("read_file", path="src/app.py")  # Shown as text, so it can be edited.
+    edit("x = 1", "x = 2")
+    assert app.read_bytes() == b"x = 2\n" + tail
+
+
 def test_unwritable_results(repo, app, edit):
     check_refused(repo, edit, "too large", "x = 1", "#" * (MAX_FILE_BYTES + 1))
     check_refused(repo, edit, "lone surrogates", "x = 1", "\ud800")
@@ -322,6 +330,11 @@ def test_bom_is_kept(app, call, edit):
     assert copied == "﻿x = 2"
     edit(copied, "x = 3")
     assert app.read_bytes() == b"\xef\xbb\xbfx = 3\ny = 2\n"
+
+
+def test_bom_counts_toward_the_size_limit(repo, app, edit):
+    app.write_bytes(b"\xef\xbb\xbf" + b"#" * (MAX_FILE_BYTES - 4) + b"\n")
+    check_refused(repo, edit, "too large", "#\n", "##\n")
 
 
 @pytest.mark.parametrize(
