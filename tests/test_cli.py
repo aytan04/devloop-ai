@@ -12,7 +12,6 @@ import devloop
 from devloop import cli
 from devloop.contracts import AssistantMessage, LLMError, LLMResponse, ToolCall
 from devloop.fakes import FakeLLMClient
-from devloop.prompts import DEFAULT_SYSTEM_PROMPT
 
 PROJECT = Path(__file__).parent.parent
 
@@ -59,13 +58,18 @@ def invoke(*args, input=None):
     return CliRunner().invoke(cli.app, [str(arg) for arg in args], input=input)
 
 
+def invoke_no_plan(*args, input=None):
+    """For scripts that change files right away, in tests that are not about plans."""
+    return invoke(*args, "--no-plan", input=input)
+
+
 def test_help_lists_all_options():
     result = invoke("--help")
     assert result.exit_code == 0
     for option in (
         *("--repo", "-C", "--model", "--max-steps", "--yes", "-y"),
         *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
-        "--allow-dirty",
+        *("--allow-dirty", "--no-plan"),
     ):
         assert option in result.output
 
@@ -97,7 +101,7 @@ def test_successful_run(repo, use_client):
     assert "list_files" in result.output
     assert "README.md" in result.output
     assert "All finished here." in result.output
-    assert client.requests[0].system == DEFAULT_SYSTEM_PROMPT
+    assert client.requests[0].system.startswith("## Role")
     assert "shopcart/cart.py" in client.requests[1].messages[-1].results[0].content
 
 
@@ -187,7 +191,7 @@ def test_ctrl_c_exits_130(repo, use_client):
             raise KeyboardInterrupt
 
     use_client(InterruptedClient())
-    result = invoke("go", "-C", repo)
+    result = invoke_no_plan("go", "-C", repo)
     assert result.exit_code == 130
     assert "Interrupted" in result.output
     assert "Traceback" not in result.output
@@ -220,7 +224,7 @@ def test_changes_are_applied_only_when_approved(repo, use_client, answer, applie
     before = (repo / "README.md").read_text()
     client = FakeLLMClient([EDIT, DONE])
     use_client(client)
-    result = invoke("rename it", "-C", repo, input=answer)
+    result = invoke_no_plan("rename it", "-C", repo, input=answer)
 
     assert result.exit_code == 0, result.output
     assert "Edit README.md" in result.output
@@ -235,7 +239,7 @@ def test_changes_are_applied_only_when_approved(repo, use_client, answer, applie
 
 def test_yes_applies_changes_without_asking(repo, use_client):
     use_client(FakeLLMClient([EDIT, DONE]))
-    result = invoke("rename it", "-C", repo, "--yes")
+    result = invoke_no_plan("rename it", "-C", repo, "--yes")
     assert result.exit_code == 0, result.output
     assert "Apply this change?" not in result.output
     assert "new[/red] title" in (repo / "README.md").read_text()
@@ -295,7 +299,7 @@ def test_invalid_config_exits_2(repo, use_client):
     models = use_client(FakeLLMClient([DONE]))
     with (repo / "pyproject.toml").open("a") as file:
         file.write('\n[tool.devloop]\ntest_timeout = "abc"\n')
-    result = invoke("go", "-C", repo)
+    result = invoke_no_plan("go", "-C", repo)
 
     assert result.exit_code == 2
     assert "pyproject.toml" in result.output
@@ -317,7 +321,7 @@ SHELL = use_tool(
 def test_commands_run_only_when_approved(repo, use_client, answer, ran):
     client = FakeLLMClient([SHELL, DONE])
     use_client(client)
-    result = invoke("make a marker", "-C", repo, input=answer)
+    result = invoke_no_plan("make a marker", "-C", repo, input=answer)
 
     assert result.exit_code == 0, result.output
     assert "Run command in ." in result.output
@@ -331,7 +335,7 @@ def test_commands_run_only_when_approved(repo, use_client, answer, ran):
 
 def test_yes_runs_commands_without_asking(repo, use_client):
     use_client(FakeLLMClient([SHELL, DONE]))
-    result = invoke("make a marker", "-C", repo, "--yes")
+    result = invoke_no_plan("make a marker", "-C", repo, "--yes")
 
     assert result.exit_code == 0, result.output
     assert "Run this command?" not in result.output
@@ -350,7 +354,7 @@ def test_always_asks_only_once(repo, use_client):
     use_client(
         FakeLLMClient([edit("# shopcart", "# one"), edit("# one", "# two"), DONE])
     )
-    result = invoke("go", "-C", repo, input="a\n")
+    result = invoke_no_plan("go", "-C", repo, input="a\n")
 
     assert result.exit_code == 0, result.output
     assert result.output.count("Apply this change?") == 1
@@ -363,7 +367,7 @@ def test_feedback_reaches_the_model(repo, use_client):
     before = (repo / "README.md").read_text()
     client = FakeLLMClient([EDIT, DONE])
     use_client(client)
-    result = invoke("go", "-C", repo, input="f\nuse a shorter title\n")
+    result = invoke_no_plan("go", "-C", repo, input="f\nuse a shorter title\n")
 
     assert result.exit_code == 0, result.output
     assert tool_result(client).is_error
@@ -380,12 +384,12 @@ def test_counts_are_not_shown_if_nothing_was_asked(repo, use_client):
 def test_no_terminal_exits_2_without_yes(repo, use_client, monkeypatch):
     monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
     models = use_client(FakeLLMClient([EDIT, DONE]))
-    result = invoke("go", "-C", repo)
+    result = invoke_no_plan("go", "-C", repo)
     assert result.exit_code == 2
     assert "No terminal to ask for approval" in result.output
     assert models == []
 
-    result = invoke("go", "-C", repo, "--yes")
+    result = invoke_no_plan("go", "-C", repo, "--yes")
     assert result.exit_code == 0, result.output
     assert "new[/red] title" in (repo / "README.md").read_text()
 
@@ -438,7 +442,7 @@ def undo_command(output):
 
 def test_without_git_warns_and_runs(repo, use_client):
     use_client(FakeLLMClient([EDIT, DONE]))
-    result = invoke("go", "-C", repo, "--yes")
+    result = invoke_no_plan("go", "-C", repo, "--yes")
     assert result.exit_code == 0, result.output
     assert "Not a git repository: changes cannot be undone with git." in result.output
     assert "Changes" not in result.output
@@ -471,7 +475,7 @@ def test_allow_dirty_keeps_the_users_files_out_of_the_undo_command(
     use_client(
         FakeLLMClient([EDIT, use_tool("create_file", path="a.py", content="1"), DONE])
     )
-    result = invoke("go", "-C", git_repo, "--allow-dirty", "--yes")
+    result = invoke_no_plan("go", "-C", git_repo, "--allow-dirty", "--yes")
 
     assert result.exit_code == 0, result.output
     assert "uncommitted changes before this run" in result.output
@@ -499,7 +503,7 @@ def test_changes_are_listed_and_the_undo_command_works(git_repo, use_client):
             ]
         )
     )
-    result = invoke("go", "-C", git_repo, "--yes")
+    result = invoke_no_plan("go", "-C", git_repo, "--yes")
     assert result.exit_code == 0, result.output
     assert "Changes" in result.output
     assert "changed  a file.py" in result.output
@@ -523,7 +527,7 @@ def test_commands_are_short_in_the_current_folder(git_repo, use_client, monkeypa
     use_client(
         FakeLLMClient([EDIT, use_tool("create_file", path="a.py", content="1"), DONE])
     )
-    output = invoke("go", "--yes").output
+    output = invoke_no_plan("go", "--yes").output
     assert "Review: git diff\n" in output
     assert "Undo: git restore README.md && git clean -f a.py\n" in output
 
@@ -536,7 +540,7 @@ def test_undo_includes_staged_changes(git_repo, use_client, monkeypatch):
             [use_tool("run_shell", command="git mv README.md docs.md"), DONE]
         )
     )
-    output = invoke("go", "--yes").output
+    output = invoke_no_plan("go", "--yes").output
     assert "Review: git diff HEAD\n" in output
     subprocess.run(undo_command(output), shell=True, check=True)
     assert git(git_repo, "status", "--short") == ""
@@ -548,7 +552,7 @@ def test_long_lists_are_cut(git_repo, use_client):
         use_tool("create_file", path=f"new{n:02}.txt", content="1") for n in range(12)
     ]
     use_client(FakeLLMClient([*calls, DONE]))
-    output = invoke("go", "-C", git_repo, "--yes").output
+    output = invoke_no_plan("go", "-C", git_repo, "--yes").output
     assert "… and 2 more" in output
     assert "new09.txt …\n" in output
     assert "new      new10.txt" not in output
@@ -570,7 +574,7 @@ def test_commits_made_during_the_run_are_reported(git_repo, use_client):
             [EDIT, use_tool("run_shell", command="git commit -am agent"), DONE]
         )
     )
-    output = invoke("go", "-C", git_repo, "--yes").output
+    output = invoke_no_plan("go", "-C", git_repo, "--yes").output
     assert "Commits were made during this run" in output
     assert "No files were changed." not in output
 
@@ -581,7 +585,7 @@ def test_commits_made_during_the_run_are_reported(git_repo, use_client):
 )
 def test_changes_are_shown_after_a_failed_run(git_repo, use_client, last, exit_code):
     use_client(FakeLLMClient([EDIT, last]))
-    result = invoke("go", "-C", git_repo, "--yes", "--max-steps", 2)
+    result = invoke_no_plan("go", "-C", git_repo, "--yes", "--max-steps", 2)
     assert result.exit_code == exit_code
     assert "changed  README.md" in result.output
 
@@ -600,7 +604,7 @@ def test_changes_after_a_crash_but_not_after_ctrl_c(git_repo, use_client, error,
             raise error
 
     use_client(Client())
-    result = invoke("go", "-C", git_repo, "--yes")
+    result = invoke_no_plan("go", "-C", git_repo, "--yes")
     assert ("changed  README.md" in result.output) == shown
     assert result.exit_code == (1 if shown else 130)
 
@@ -612,3 +616,84 @@ def test_dirty_check_comes_before_the_api_key(git_repo):
     assert result.exit_code == 2
     assert "README.md" in result.output
     assert "GEMINI_API_KEY" not in result.output
+
+
+# --- Planning -----------------------------------------------------------------
+
+PLAN = use_tool(
+    "update_plan", steps=[{"text": "Rename it", "status": "in_progress"}], note="Why"
+)
+
+
+def tool_names(client):
+    return {tool.name for tool in client.requests[0].tools}
+
+
+def test_plan_is_required_by_default(repo, use_client):
+    client = FakeLLMClient([EDIT, PLAN, EDIT, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "update_plan" in tool_names(client)
+    assert "call update_plan" in client.requests[0].system
+    assert "Make a short plan with update_plan" in tool_result(client).content
+    # The refused edit never reached the user.
+    assert result.output.count("Apply this change?") == 1
+    assert "▸ Rename it" in result.output
+    assert "re-planned" not in result.output
+    assert "new[/red] title" in (repo / "README.md").read_text()
+
+
+def test_no_plan_option(repo, use_client):
+    client = FakeLLMClient([EDIT, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--yes", "--no-plan")
+    assert result.exit_code == 0, result.output
+    assert tool_names(client) == {
+        *("read_file", "list_files", "search", "edit_file", "create_file"),
+        *("run_tests", "run_shell"),
+    }
+    assert "update_plan" not in client.requests[0].system
+    assert "new[/red] title" in (repo / "README.md").read_text()
+
+
+def test_system_prompt_describes_the_run(repo, use_client):
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    invoke("go", "-C", repo, "--test-cmd", "make check", "--max-steps", 7)
+    system = client.requests[0].system
+    assert "run_tests runs: make check" in system
+    assert "at most 7 model calls" in system
+    assert "The user approves every" in system
+
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    invoke("go", "-C", repo, "--yes")
+    assert "run_tests runs: pytest (default)" in client.requests[0].system
+    assert "The user approves every" not in client.requests[0].system
+
+
+def test_replans_are_shown(repo, use_client):
+    use_client(FakeLLMClient([PLAN, PLAN, PLAN, DONE]))
+    assert "\nre-planned 2×\n" in invoke("go", "-C", repo).output
+
+
+def test_path_filter_works_with_and_without_a_plan(repo, use_client):
+    run = use_tool("run_tests", path_filter="tests/test_pagination.py")
+    for options in ([], ["--no-plan"]):
+        client = FakeLLMClient([run, DONE])
+        use_client(client)
+        invoke("go", "-C", repo, *options)
+        assert tool_result(client).content.startswith("Tests: 3 passed, 1 failed")
+
+
+def test_failing_tests_after_an_edit_need_a_new_plan(repo, use_client):
+    client = FakeLLMClient([PLAN, EDIT, use_tool("run_tests"), SHELL, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--yes")
+    assert result.exit_code == 0, result.output
+    tests, shell = (client.requests[n].messages[-1].results[0] for n in (3, 4))
+    assert "Your changes did not make the tests pass." in tests.content
+    assert shell.content.startswith("Your last changes left tests failing")
+    assert not (repo / "marker.txt").exists()

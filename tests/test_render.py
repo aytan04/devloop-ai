@@ -253,3 +253,36 @@ def test_done_panel(status, words):
     hint = "raise --max-steps or narrow the task"
     assert (hint in output) == (status == "step_limit")
     assert ("503 [overloaded]" in output) == (status == "llm_error")
+
+
+def plan_events(note, is_error=False):
+    steps = [
+        {"text": "Read [red]it[/red]", "status": "done"},
+        {"text": "Fix it", "status": "in_progress"},
+        {"text": "Test \x1b[2Jit", "status": "pending"},
+    ]
+    call = ToolCall(id="1", name="update_plan", input={"steps": steps, "note": note})
+    return ToolStarted(step=1, call=call), finished("stored", is_error)
+
+
+def test_plan_panel():
+    output = render(*plan_events("Rounds [b]down"))
+    assert "→ update_plan\n" in output
+    assert "─ Plan ─" in output
+    assert "✓ Read [red]it[/red] " in output
+    assert "▸ Fix it " in output
+    assert "○ Test �[2Jit " in output
+    assert "Rounds [b]down" in output
+    for raw in ("steps=", "in_progress", "stored"):
+        assert raw not in output
+
+
+def test_plan_panel_without_a_note():
+    assert len(render(*plan_events("")).splitlines()) == 6
+
+
+def test_refused_plan_shows_the_error():
+    output = render(*plan_events("", is_error=True))
+    assert "✗ stored" in output
+    assert "─ Plan ─" not in output
+    assert "steps=" not in output
