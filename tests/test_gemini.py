@@ -192,6 +192,41 @@ def test_original_content_is_replayed_unchanged_after_a_json_round_trip():
     assert replayed.parts[2].thought_signature == SIGNATURE
 
 
+def test_consecutive_user_turns_are_sent_as_one():
+    """A run that is stopped adds a message right after the tool results."""
+    call = ToolCall(id="x1", name="read", input={"path": "a"})
+    stop = UserMessage(content="STOP. Reply with a summary.")
+    client, fake, _ = make_client(response(text("done")), response(text("done")))
+    client.complete(
+        LLMRequest(
+            messages=(
+                USER,
+                AssistantMessage(tool_calls=(call,)),
+                results(ToolResult(call_id="x1", content="1")),
+                stop,
+            )
+        )
+    )
+    client.complete(LLMRequest(messages=(USER, stop)))
+
+    first, second = (c.contents for c in fake.calls)
+    assert [content.role for content in first] == ["user", "model", "user"]
+    assert first[2] == types.Content(
+        role="user",
+        parts=[
+            types.Part.from_function_response(
+                name="read", id="x1", response={"result": "1"}
+            ),
+            text("STOP. Reply with a summary."),
+        ],
+    )
+    assert second == [
+        types.Content(
+            role="user", parts=[text("hi"), text("STOP. Reply with a summary.")]
+        )
+    ]
+
+
 def test_assistant_message_without_provider_data_is_rebuilt():
     call = ToolCall(id="x1", name="read", input={"path": "a"})
     client, fake, _ = make_client(response(text("done")))

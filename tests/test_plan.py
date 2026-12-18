@@ -22,10 +22,12 @@ from devloop.plan import (
     UpdatePlanInput,
     guard_tools,
     make_plan_tool,
+    track_tools,
 )
 from devloop.read_tools import make_read_tools
 from devloop.runner import SubprocessRunner
 from devloop.shell_tools import make_shell_tools
+from devloop.stop import StopPolicy
 from devloop.workspace import Workspace
 
 SAMPLE_REPO = Path(__file__).resolve().parent.parent / "fixtures" / "sample_repo"
@@ -39,31 +41,39 @@ FAILED = RunResult(
 BROKEN = RunResult(status="broken", output="ImportError")
 
 HINT = "Your changes did not make the tests pass."
+PASS_HINT = (
+    "All tests pass. Stop now: do not make more changes. Reply with your summary."
+)
 
 
 class Setup:
-    """The guarded tools of the CLI, with a scripted runner and a spy approver."""
+    """The guarded tools of the CLI, with a scripted runner and a spy approver.
 
-    def __init__(self, repo, *results, approve=True):
+    With plan=False, the tools are those of a run without the update_plan tool.
+    """
+
+    def __init__(self, repo, *results, approve=True, policy=None, plan=True):
         self.repo = repo
         self.state = PlanState()
         self.asked = []
         workspace = Workspace(repo)
-        runner = RecordingRunner(FakeRunner(list(results)), self.state)
+        runner = RecordingRunner(FakeRunner(list(results)), self.state, policy)
 
         def approver(summary, detail):
             self.asked.append(summary)
             return approve
 
-        tools = guard_tools(
-            [
-                *make_read_tools(workspace),
-                *make_edit_tools(workspace, approver),
-                *make_shell_tools(workspace, runner, DevloopConfig(), approver),
-                make_plan_tool(self.state),
-            ],
-            self.state,
-        )
+        tools = [
+            *make_read_tools(workspace),
+            *make_edit_tools(workspace, approver),
+            *make_shell_tools(workspace, runner, DevloopConfig(), approver),
+        ]
+        if plan:
+            tools = guard_tools(
+                [*tools, make_plan_tool(self.state)], self.state, policy
+            )
+        else:
+            tools = track_tools(tools, self.state, policy)
         self.tools = {tool.name: tool for tool in tools}
 
     def call(self, name, **tool_input):
@@ -304,6 +314,101 @@ def test_other_tools_and_missing_tools_are_left_alone():
     tool = Tool(name="other", description="", input_model=NoInput, run=lambda _: "ok")
     assert guard_tools([tool], PlanState()) == [tool]
     assert guard_tools([], PlanState()) == []
+    assert track_tools([tool], PlanState()) == [tool]
+
+
+# --- The stop policy ----------------------------------------------------------
+
+
+class SpyPolicy(StopPolicy):
+    """A StopPolicy that records what it is told."""
+
+    def __init__(self):
+        super().__init__()
+        self.runs = []
+        self.edits = 0
+
+    def on_tests(self, result, edits_since_last_tests, *, partial=False):
+        self.runs.append((result, edits_since_last_tests, partial))
+        super().on_tests(result, edits_since_last_tests, partial=partial)
+
+    def on_edit(self):
+        self.edits += 1
+        super().on_edit()
+
+
+def test_edits_since_the_last_test_run_are_counted():
+    state = PlanState()
+    state.record_edit()
+    state.record_edit()
+    assert (state.edits_since_plan, state.edits_since_last_tests) == (2, 2)
+    state.record_tests(FAILED)
+    assert (state.edits_since_plan, state.edits_since_last_tests) == (2, 0)
+    assert state.needs_replan
+
+
+def test_recording_runner_tells_the_policy_how_many_edits_came_before(tmp_path):
+    policy = SpyPolicy()
+    state = PlanState(edits_since_last_tests=2)
+    runner = RecordingRunner(FakeRunner([FAILED, PASSED]), state, policy)
+    runner.run_tests(tmp_path)
+    runner.run_tests(tmp_path)
+    assert policy.runs == [(FAILED, 2, False), (PASSED, 0, False)]
+
+
+def test_recording_runner_tells_the_policy_when_only_some_tests_ran(tmp_path):
+    class FilteringRunner:
+        def run_tests(self, repo, *, timeout_seconds=300, path_filter=None):
+            return PASSED
+
+    policy = SpyPolicy()
+    runner = RecordingRunner(FilteringRunner(), PlanState(), policy)
+    runner.run_tests(tmp_path, path_filter="tests/test_a.py")
+    runner.run_tests(tmp_path)
+    assert [partial for *_, partial in policy.runs] == [True, False]
+
+
+def test_run_tests_says_to_stop_when_the_tests_pass_after_edits(repo):
+    setup = Setup(repo, FAILED, PASSED, PASSED, policy=StopPolicy())
+    assert PASS_HINT not in setup.call("run_tests")
+    setup.plan()
+    setup.edit()
+    assert setup.call("run_tests").endswith(f"\n\n{PASS_HINT}")
+    # Still true when the tests run again without changes.
+    assert setup.call("run_tests").endswith(PASS_HINT)
+
+
+def test_run_tests_says_nothing_if_the_tests_passed_before_any_edit(repo):
+    setup = Setup(repo, PASSED, PASSED, policy=StopPolicy())
+    assert PASS_HINT not in setup.call("run_tests")
+    setup.plan()
+    setup.edit()
+    assert PASS_HINT not in setup.call("run_tests")
+
+
+def test_edits_but_not_commands_are_reported_to_the_policy(repo):
+    policy = SpyPolicy()
+    setup = Setup(repo, policy=policy)
+    setup.plan()
+    setup.edit()
+    setup.call("create_file", path="b.py", content="y")
+    setup.call("run_shell", command="echo hi")
+    assert policy.edits == 2
+
+
+def test_without_a_plan_edits_are_recorded_and_nothing_is_refused(repo):
+    policy = SpyPolicy()
+    setup = Setup(repo, FAILED, policy=policy, plan=False)
+    assert "update_plan" not in setup.tools
+    setup.edit()
+    output = setup.call("run_tests")
+    assert HINT not in output
+    setup.call("run_shell", command="echo hi")
+    setup.edit(old="x = 2", new="x = 3")
+    assert (repo / "a.py").read_text() == "x = 3\n"
+    assert setup.asked == ["Edit a.py", "Run command in .", "Edit a.py"]
+    assert (policy.edits, setup.state.edits_since_last_tests) == (2, 1)
+    assert policy.runs == [(FAILED, 1, False)]
 
 
 # --- A whole run --------------------------------------------------------------

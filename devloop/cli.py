@@ -18,21 +18,32 @@ from devloop import __version__
 from devloop.agent import run_agent
 from devloop.approval import Approver
 from devloop.config import ConfigError, load_config
-from devloop.contracts import LLMClient, Runner
+from devloop.contracts import Event, LLMClient, RunFinished, RunResult, RunStatus
 from devloop.edit_tools import make_edit_tools
 from devloop.gemini import GeminiClient
 from devloop.gitstate import GitStatus, git_status
-from devloop.plan import PlanState, RecordingRunner, guard_tools, make_plan_tool
+from devloop.plan import (
+    PlanState,
+    RecordingRunner,
+    guard_tools,
+    make_plan_tool,
+    track_tools,
+)
 from devloop.prompts import PromptContext, build_system_prompt
 from devloop.read_tools import make_read_tools
 from devloop.render import EventRenderer, clean_text
 from devloop.runner import SubprocessRunner
 from devloop.shell_tools import make_shell_tools
+from devloop.stop import StopPolicy, run_succeeded
 from devloop.workspace import Workspace
 
+# A run that finished exits with 1 instead of 0 if its last test run failed.
 _EXIT_CODES = {
     "completed": 0,
+    "tests_passed": 0,
     "step_limit": 1,
+    "token_budget": 1,
+    "stuck": 1,
     "max_tokens": 1,
     "refusal": 1,
     "llm_error": 2,
@@ -86,6 +97,14 @@ def run(
     max_steps: Annotated[
         int, typer.Option("--max-steps", min=1, max=100, help="Most model calls.")
     ] = 20,
+    max_tokens_total: Annotated[
+        int,
+        typer.Option(
+            "--max-tokens-total",
+            min=10_000,
+            help="Most tokens for the whole run, input and output together.",
+        ),
+    ] = 300_000,
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Approve changes and commands without asking."),
@@ -111,6 +130,23 @@ def run(
             "--no-plan", help="Let the agent change files without making a plan."
         ),
     ] = False,
+    no_wrap_up: Annotated[
+        bool,
+        typer.Option(
+            "--no-wrap-up",
+            help="Do not ask the model for a summary when the run is stopped early.",
+        ),
+    ] = False,
+    repeat_limit: Annotated[
+        int,
+        typer.Option(
+            "--repeat-limit",
+            min=2,
+            hidden=True,
+            help="Stop when the same tests fail the same way this many times in a "
+            "row after edits.",
+        ),
+    ] = 3,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Show full tool output and token usage."),
@@ -161,16 +197,24 @@ def run(
     )
     approver = None if yes else Approver(console, before_prompt=renderer.close)
     state = PlanState()
-    runner: Runner = SubprocessRunner(config.test_command)
-    if not no_plan:
-        runner = RecordingRunner(runner, state)
+    policy = StopPolicy(repeat_limit=repeat_limit)
+    runner = RecordingRunner(SubprocessRunner(config.test_command), state, policy)
     tools = [
         *make_read_tools(workspace),
         *make_edit_tools(workspace, approver),
         *make_shell_tools(workspace, runner, config, approver),
     ]
-    if not no_plan:
-        tools = guard_tools([*tools, make_plan_tool(state)], state)
+    if no_plan:
+        tools = track_tools(tools, state, policy)
+    else:
+        tools = guard_tools([*tools, make_plan_tool(state)], state, policy)
+
+    def on_event(event: Event) -> None:
+        if isinstance(event, RunFinished):
+            # The panel at the end shows the tests, which the event leaves out.
+            renderer.set_test_result(policy.last_result)
+        renderer(event)
+
     context = PromptContext.detect(
         workspace.root,
         test_command=config.test_command or "pytest (default)",
@@ -185,7 +229,10 @@ def run(
             tools=tools,
             system=build_system_prompt(context),
             max_steps=max_steps,
-            on_event=renderer,
+            on_event=on_event,
+            should_stop=policy.should_stop,
+            wrap_up=not no_wrap_up,
+            max_tokens_total=max_tokens_total,
         )
         _print_outcome(console, workspace.root, before, approver, state)
     except KeyboardInterrupt:
@@ -199,7 +246,14 @@ def run(
         raise
     finally:
         renderer.close()
-    raise typer.Exit(_EXIT_CODES[result.status])
+    raise typer.Exit(_exit_code(result.status, policy.last_result))
+
+
+def _exit_code(status: RunStatus, tests: RunResult | None) -> int:
+    code = _EXIT_CODES[status]
+    if code == 0 and not run_succeeded(status, tests):
+        return 1
+    return code
 
 
 def _check_git_status(

@@ -125,7 +125,7 @@ def _to_config(request: LLMRequest) -> types.GenerateContentConfig:
 
 
 def _to_contents(messages: tuple[Message, ...]) -> list[types.Content]:
-    contents = []
+    contents: list[types.Content] = []
     previous = None
     for message in messages:
         if isinstance(message, UserMessage):
@@ -137,7 +137,13 @@ def _to_contents(messages: tuple[Message, ...]) -> list[types.Content]:
         else:
             # LLMRequest guarantees that results follow the matching calls.
             content = _tool_results_content(message, previous)
-        contents.append(content)
+        if contents and contents[-1].role == content.role == "user":
+            # Turns must alternate, so tool results followed by a message, as
+            # when a run is stopped, are sent as one turn.
+            parts = [*(contents[-1].parts or []), *(content.parts or [])]
+            contents[-1] = types.Content(role="user", parts=parts)
+        else:
+            contents.append(content)
         previous = message
     return contents
 

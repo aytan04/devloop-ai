@@ -4,7 +4,7 @@ import re
 from pathlib import Path
 
 from pydantic import JsonValue
-from rich.console import Console, Group
+from rich.console import Console, Group, RenderableType
 from rich.markdown import Markdown
 from rich.panel import Panel
 from rich.rule import Rule
@@ -16,6 +16,7 @@ from devloop.contracts import (
     Event,
     ModelReplied,
     RunFinished,
+    RunResult,
     RunStarted,
     StepStarted,
     ToolCall,
@@ -25,6 +26,7 @@ from devloop.contracts import (
     Usage,
 )
 from devloop.plan import PLAN_TOOL, UpdatePlanInput
+from devloop.stop import run_succeeded
 
 PREVIEW_LINES = 6
 MAX_ARG_LENGTH = 60
@@ -42,12 +44,21 @@ _PLAN_MARKS = {
     "pending": ("○", "dim"),
 }
 
+# What the final panel says when a run ended without a reason of its own.
 _OUTCOMES = {
-    "completed": ("green", "Completed"),
-    "step_limit": ("yellow", "Stopped at the step limit"),
-    "max_tokens": ("yellow", "Stopped because the reply was too long"),
-    "refusal": ("yellow", "The model declined to answer"),
-    "llm_error": ("red", "The model call failed"),
+    "completed": "Completed.",
+    "step_limit": "Stopped at the step limit.",
+    "max_tokens": "Stopped because the reply was too long.",
+    "refusal": "The model declined to answer.",
+    "llm_error": "The model call failed.",
+    "token_budget": "Stopped at the token budget.",
+    "stuck": "Stopped because the same tests kept failing.",
+    "tests_passed": "All tests pass.",
+}
+
+_HINTS = {
+    "step_limit": "Hint: raise --max-steps or narrow the task",
+    "token_budget": "Hint: raise --max-tokens-total or narrow the task",
 }
 
 
@@ -77,21 +88,33 @@ class EventRenderer:
         self._max_steps = max_steps
         self._auto_approve = auto_approve
         self._tests = tests
+        self._test_result: RunResult | None = None
         self._spinner: Status | None = None
         # Results only carry the call id, so remember the calls.
         self._calls: dict[str, ToolCall] = {}
+        # The last step started. A reply after it answers the wrap-up call.
+        self._step: int | None = None
+        self._shown_reply: str | None = None
+
+    def set_test_result(self, result: RunResult | None) -> None:
+        """Set the last test result, for the panel at the end. None if none ran."""
+        self._test_result = result
 
     def __call__(self, event: Event) -> None:
         match event:
             case RunStarted():
+                self._step = 0
                 self._header(event.task)
             case StepStarted():
+                self._step = event.step
                 self._console.print(Rule(f"Step {event.step}"))
                 self._spinner = self._console.status("Thinking…")
                 self._spinner.start()
             case ModelReplied():
                 self.close()
-                self._reply(event)
+                # The summary from the wrap-up call is shown with the panel.
+                if self._step is None or event.step <= self._step:
+                    self._reply(event)
             case ToolStarted():
                 self._calls[event.call.id] = event.call
                 # The plan is shown in full once it has been stored.
@@ -129,6 +152,7 @@ class EventRenderer:
         self._console.print(Panel(_table(rows), title="devloop", border_style="blue"))
 
     def _reply(self, event: ModelReplied) -> None:
+        self._shown_reply = event.response.message.content
         text = clean_text(event.response.message.content)
         if text.strip():
             # Show link targets as text, so a link cannot hide where it goes.
@@ -181,19 +205,36 @@ class EventRenderer:
         self._console.print(grid)
 
     def _summary(self, event: RunFinished) -> None:
-        color, outcome = _OUTCOMES[event.status]
+        # A completed run's summary is its last reply, which is already shown.
+        summary = clean_text(event.summary)
+        if summary.strip() and event.summary != self._shown_reply:
+            self._console.print(Rule("Summary"))
+            self._console.print(Markdown(summary, hyperlinks=False))
+
+        succeeded = run_succeeded(event.status, self._test_result)
+        if event.status == "llm_error":
+            title, color = "Failed", "red"
+        elif succeeded:
+            title, color = "Done", "green"
+        else:
+            title, color = "Stopped", "yellow"
+        if event.reason:
+            reason = event.reason
+        elif event.status == "completed" and not succeeded:
+            reason = "The agent finished, but the last test run failed."
+        else:
+            reason = _OUTCOMES[event.status]
         rows = [
-            ("Status", outcome),
+            ("Tests", _format_tests(self._test_result)),
             ("Steps", str(event.steps)),
             ("Tokens", _format_usage(event.usage)),
         ]
         if event.error:
-            rows.insert(1, ("Error", event.error))
-        body = _table(rows)
-        if event.status == "step_limit":
-            hint = Text("Hint: raise --max-steps or narrow the task", "yellow")
-            body = Group(body, hint)
-        self._console.print(Panel(body, title="Done", border_style=color))
+            rows.insert(0, ("Error", event.error))
+        parts: list[RenderableType] = [Text(clean_text(reason)), Text(), _table(rows)]
+        if event.status in _HINTS:
+            parts.append(Text(_HINTS[event.status], "yellow"))
+        self._console.print(Panel(Group(*parts), title=title, border_style=color))
 
 
 def _table(rows: list[tuple[str, str]]) -> Table:
@@ -220,6 +261,18 @@ def _format_arg(value: JsonValue) -> str:
 
 def _format_usage(usage: Usage) -> str:
     return f"{usage.input_tokens:,} in, {usage.output_tokens:,} out"
+
+
+def _format_tests(result: RunResult | None) -> str:
+    if result is None:
+        return "not run"
+    if result.status == "broken":
+        return "broken (could not run)"
+    if result.status == "timed_out":
+        return "timed out"
+    if result.failures:
+        return f"{len(result.failures)} failed"
+    return f"{sum(case.outcome == 'passed' for case in result.cases)} passed"
 
 
 def clean_text(text: str) -> str:

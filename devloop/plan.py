@@ -1,4 +1,7 @@
-"""Make the agent plan before it edits, and again when its edits fail the tests."""
+"""Make the agent plan before it edits, and again when its edits fail the tests.
+
+The same wrappers record edits and test runs for the stop rules of a run.
+"""
 
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -10,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from devloop.agent import Tool, ToolError
 from devloop.contracts import Runner, RunResult
+from devloop.stop import StopPolicy
 
 PLAN_TOOL = "update_plan"
 
@@ -29,6 +33,9 @@ _REPLAN = (
 _REPLAN_HINT = (
     "\n\nYour changes did not make the tests pass. Update your plan with "
     "update_plan, saying what you learned, before editing again."
+)
+_PASS_HINT = (
+    "\n\nAll tests pass. Stop now: do not make more changes. Reply with your summary."
 )
 
 
@@ -71,6 +78,7 @@ class PlanState:
 
     An update that only changes the status of steps is not a new plan: it does
     not count as a replan, and edits made before it still count.
+    edits_since_last_tests counts the edits since the tests last ran.
     """
 
     steps: tuple[PlanStep, ...] = ()
@@ -78,6 +86,7 @@ class PlanState:
     needs_replan: bool = False
     edits_since_plan: int = 0
     replans: int = 0
+    edits_since_last_tests: int = 0
 
     def record_plan(self, plan: UpdatePlanInput) -> None:
         old_texts = [step.text for step in self.steps]
@@ -93,10 +102,12 @@ class PlanState:
 
     def record_edit(self) -> None:
         self.edits_since_plan += 1
+        self.edits_since_last_tests += 1
 
     def record_tests(self, result: RunResult) -> None:
         if self.edits_since_plan > 0 and not result.succeeded:
             self.needs_replan = True
+        self.edits_since_last_tests = 0
 
 
 def make_plan_tool(state: PlanState) -> Tool:
@@ -128,11 +139,17 @@ def _update_plan(state: PlanState, args: UpdatePlanInput) -> str:
 
 
 class RecordingRunner:
-    """A Runner that passes every test run on to another, and its result to state."""
+    """A Runner that passes every test run on to another, and its result to state.
 
-    def __init__(self, runner: Runner, state: PlanState):
+    With a policy, the result goes to the policy as well.
+    """
+
+    def __init__(
+        self, runner: Runner, state: PlanState, policy: StopPolicy | None = None
+    ):
         self._runner = runner
         self._state = state
+        self._policy = policy
 
     # run_tests accepts a path_filter only if its runner is an instance of
     # SubprocessRunner. Let isinstance see the runner that does the work, so
@@ -147,46 +164,88 @@ class RecordingRunner:
         result = self._runner.run_tests(
             repo, timeout_seconds=timeout_seconds, **options
         )
+        if self._policy is not None:
+            # Before record_tests, which forgets the edits since the last run.
+            self._policy.on_tests(
+                result,
+                self._state.edits_since_last_tests,
+                partial=options.get("path_filter") is not None,
+            )
         self._state.record_tests(result)
         return result
 
 
-def guard_tools(tools: list[Tool], state: PlanState) -> list[Tool]:
+def guard_tools(
+    tools: list[Tool], state: PlanState, policy: StopPolicy | None = None
+) -> list[Tool]:
     """Return tools that refuse changes and commands until the plan is up to date.
 
-    A refused call reaches neither the tool nor the user. The runner behind
-    run_tests must be a RecordingRunner with the same state.
+    A refused call reaches neither the tool nor the user. Edits are recorded
+    as by track_tools. The runner behind run_tests must be a RecordingRunner
+    with the same state and policy.
     """
-    return [_guard(tool, state) for tool in tools]
+    return [_guard(tool, state, policy, require_plan=True) for tool in tools]
 
 
-def _guard(tool: Tool, state: PlanState) -> Tool:
-    if tool.name in _GUARDED_TOOLS:
+def track_tools(
+    tools: list[Tool], state: PlanState, policy: StopPolicy | None = None
+) -> list[Tool]:
+    """Return tools that record edits in state and policy, without a plan.
+
+    run_tests tells the model to stop when the policy finds that the tests
+    pass. The runner behind it must be a RecordingRunner with the same state
+    and policy.
+    """
+    return [_guard(tool, state, policy, require_plan=False) for tool in tools]
+
+
+def _guard(
+    tool: Tool, state: PlanState, policy: StopPolicy | None, require_plan: bool
+) -> Tool:
+    # Edits are always recorded. Commands only need wrapping to be refused.
+    if tool.name in _EDIT_TOOLS or (require_plan and tool.name in _GUARDED_TOOLS):
         is_edit = tool.name in _EDIT_TOOLS
-        return replace(tool, run=partial(_run_guarded, tool.run, state, is_edit))
+        run = partial(_run_guarded, tool.run, state, policy, is_edit, require_plan)
+        return replace(tool, run=run)
     if tool.name == "run_tests":
-        return replace(tool, run=partial(_run_tests, tool.run, state))
+        run = partial(_run_tests, tool.run, state, policy, require_plan)
+        return replace(tool, run=run)
     return tool
 
 
 def _run_guarded(
-    run: Callable[[Any], str], state: PlanState, is_edit: bool, args: Any
+    run: Callable[[Any], str],
+    state: PlanState,
+    policy: StopPolicy | None,
+    is_edit: bool,
+    require_plan: bool,
+    args: Any,
 ) -> str:
-    if not state.has_plan:
+    if require_plan and not state.has_plan:
         raise ToolError(_NO_PLAN)
-    if state.needs_replan:
+    if require_plan and state.needs_replan:
         raise ToolError(_REPLAN)
     output = run(args)
     if is_edit:
         state.record_edit()
+        if policy is not None:
+            policy.on_edit()
     return output
 
 
-def _run_tests(run: Callable[[Any], str], state: PlanState, args: Any) -> str:
+def _run_tests(
+    run: Callable[[Any], str],
+    state: PlanState,
+    policy: StopPolicy | None,
+    require_plan: bool,
+    args: Any,
+) -> str:
     # Only the run that failed gets the hint. A later run can pass, for example
     # with a path_filter, while a new plan is still needed.
     needed_before = state.needs_replan
     output = run(args)
-    if state.needs_replan and not needed_before:
+    if require_plan and state.needs_replan and not needed_before:
         output += _REPLAN_HINT
+    if policy is not None and policy.tests_pass:
+        output += _PASS_HINT
     return output
