@@ -6,9 +6,11 @@ from rich.console import Console
 
 from devloop.contracts import (
     AssistantMessage,
+    CaseResult,
     LLMResponse,
     ModelReplied,
     RunFinished,
+    RunResult,
     RunStarted,
     StepStarted,
     ToolCall,
@@ -20,9 +22,10 @@ from devloop.contracts import (
 from devloop.render import EventRenderer
 
 
-def render(*events, **kwargs):
+def render(*events, test_result=None, **kwargs):
     console = Console(record=True, width=100, color_system=None, file=io.StringIO())
     renderer = EventRenderer(console, **kwargs)
+    renderer.set_test_result(test_result)
     for event in events:
         renderer(event)
     renderer.close()
@@ -160,10 +163,11 @@ def test_preview_cuts_very_long_lines():
     assert "…" in output
 
 
-def render_styles(*events):
+def render_styles(*events, test_result=None):
     """Render with the styles as escape codes, to see what is bold."""
     console = Console(record=True, width=100, color_system=None, file=io.StringIO())
     renderer = EventRenderer(console)
+    renderer.set_test_result(test_result)
     for event in events:
         renderer(event)
     return console.export_text(styles=True)
@@ -221,23 +225,48 @@ def test_terminal_escape_codes_are_neutralised():
         replied(evil),
         started(**{evil: evil}),
         finished(evil),
-        RunFinished(status="llm_error", steps=1, usage=Usage(), error=evil),
+        RunFinished(
+            status="llm_error",
+            steps=1,
+            usage=Usage(),
+            error=evil,
+            reason=evil,
+            summary=evil + "!",
+        ),
     )
     assert "\x1b" not in output
     assert "\x07" not in output
 
 
+def run_result(*outcomes, status="completed"):
+    cases = tuple(
+        CaseResult(id=f"t.py::t{n}", outcome=o) for n, o in enumerate(outcomes)
+    )
+    return RunResult(status=status, cases=cases)
+
+
+PASSED = run_result(*["passed"] * 7)
+FAILED = run_result("passed", "failed", "error")
+HINTS = {
+    "step_limit": "Hint: raise --max-steps or narrow the task",
+    "token_budget": "Hint: raise --max-tokens-total or narrow the task",
+}
+
+
 @pytest.mark.parametrize(
-    "status, words",
+    "status, title, words",
     [
-        ("completed", "Completed"),
-        ("step_limit", "Stopped at the step limit"),
-        ("max_tokens", "the reply was too long"),
-        ("refusal", "declined"),
-        ("llm_error", "The model call failed"),
+        ("completed", "Done", "Completed."),
+        ("tests_passed", "Done", "All tests pass."),
+        ("step_limit", "Stopped", "Stopped at the step limit."),
+        ("token_budget", "Stopped", "Stopped at the token budget."),
+        ("stuck", "Stopped", "Stopped because the same tests kept failing."),
+        ("max_tokens", "Stopped", "the reply was too long"),
+        ("refusal", "Stopped", "declined"),
+        ("llm_error", "Failed", "The model call failed."),
     ],
 )
-def test_done_panel(status, words):
+def test_done_panel(status, title, words):
     output = render(
         RunFinished(
             status=status,
@@ -246,13 +275,126 @@ def test_done_panel(status, words):
             error="503 [overloaded]" if status == "llm_error" else "",
         )
     )
-    assert "Done" in output
-    assert words in output
+    lines = output.splitlines()
+    assert f" {title} " in lines[0]
+    assert words in lines[1]
+    assert "Tests   not run" in output
     assert "Steps   4" in output
     assert "4,812 in, 1,234,567 out" in output
-    hint = "raise --max-steps or narrow the task"
-    assert (hint in output) == (status == "step_limit")
+    assert ("Hint:" in output) == (status in HINTS)
+    assert HINTS.get(status, "") in output
     assert ("503 [overloaded]" in output) == (status == "llm_error")
+
+
+@pytest.mark.parametrize(
+    "status, test_result, colour",
+    [
+        ("completed", None, "32"),
+        ("completed", PASSED, "32"),
+        ("tests_passed", PASSED, "32"),
+        ("completed", FAILED, "33"),
+        ("stuck", FAILED, "33"),
+        ("step_limit", PASSED, "33"),
+        ("llm_error", PASSED, "31"),
+    ],
+)
+def test_panel_colour(status, test_result, colour):
+    event = RunFinished(status=status, steps=1, usage=Usage())
+    top = render_styles(event, test_result=test_result).splitlines()[0]
+    assert top.startswith(f"\x1b[{colour}m")
+
+
+@pytest.mark.parametrize(
+    "test_result, title, reason",
+    [
+        (None, "Done", "Completed."),
+        (PASSED, "Done", "Completed."),
+        (FAILED, "Stopped", "The agent finished, but the last test run failed."),
+        (RunResult(status="broken"), "Stopped", "but the last test run failed."),
+    ],
+)
+def test_completed_run_is_done_only_if_its_tests_pass(test_result, title, reason):
+    event = RunFinished(status="completed", steps=1, usage=Usage())
+    lines = render(event, test_result=test_result).splitlines()
+    assert f" {title} " in lines[0]
+    assert reason in lines[1]
+
+
+def test_reason_is_shown_under_the_title():
+    reason = "The same tests failed the same way 3 times in a row after edits: t.py::a."
+    event = RunFinished(status="stuck", steps=9, usage=Usage(), reason=reason)
+    lines = render(event, test_result=FAILED).splitlines()
+    assert " Stopped " in lines[0]
+    assert reason in lines[1]
+    assert "kept failing" not in "\n".join(lines)
+
+
+@pytest.mark.parametrize(
+    "test_result, line",
+    [
+        (None, "Tests   not run"),
+        (PASSED, "Tests   7 passed"),
+        (FAILED, "Tests   2 failed"),
+        (run_result("skipped"), "Tests   0 passed"),
+        (
+            RunResult(status="broken", output="E   boom"),
+            "Tests   broken (could not run)",
+        ),
+        (RunResult(status="timed_out"), "Tests   timed out"),
+    ],
+)
+def test_tests_line(test_result, line):
+    event = RunFinished(status="completed", steps=1, usage=Usage())
+    assert line in render(event, test_result=test_result)
+
+
+SUMMARY = "**Problem** page_count rounds down\n\n**What's left** Nothing"
+
+
+def test_summary_of_a_stopped_run_is_shown_once_before_the_panel():
+    wrap_up_reply = ModelReplied(
+        step=3,
+        response=LLMResponse(
+            message=AssistantMessage(content=SUMMARY), stop_reason="end_turn"
+        ),
+    )
+    output = render(
+        RunStarted(task="go"),
+        StepStarted(step=1),
+        StepStarted(step=2),
+        wrap_up_reply,
+        RunFinished(
+            status="stuck", steps=2, usage=Usage(), reason="Stuck.", summary=SUMMARY
+        ),
+    )
+    assert output.count("page_count rounds down") == 1
+    assert "**" not in output
+    order = ["─ Step 2 ─", "─ Summary ─", "page_count rounds down", " Stopped "]
+    positions = [output.index(text) for text in order]
+    assert positions == sorted(positions)
+
+
+def test_summary_is_shown_without_the_wrap_up_reply():
+    event = RunFinished(status="step_limit", steps=20, usage=Usage(), summary=SUMMARY)
+    output = render(event)
+    assert "─ Summary ─" in output
+    assert "What's left Nothing" in output
+
+
+def test_summary_of_a_completed_run_is_its_last_reply_and_not_shown_twice():
+    output = render(
+        RunStarted(task="go"),
+        StepStarted(step=1),
+        replied(SUMMARY),
+        RunFinished(status="completed", steps=1, usage=Usage(), summary=SUMMARY),
+    )
+    assert output.count("page_count rounds down") == 1
+    assert "─ Summary ─" not in output
+
+
+def test_no_summary_without_one():
+    output = render(RunFinished(status="step_limit", steps=20, usage=Usage()))
+    assert "Summary" not in output
 
 
 def plan_events(note, is_error=False):

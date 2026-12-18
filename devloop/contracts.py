@@ -197,7 +197,16 @@ class Runner(Protocol):
 
 # --- Agent events -------------------------------------------------------------
 
-RunStatus = Literal["completed", "step_limit", "max_tokens", "refusal", "llm_error"]
+RunStatus = Literal[
+    "completed",
+    "step_limit",
+    "max_tokens",
+    "refusal",
+    "llm_error",
+    "token_budget",
+    "stuck",
+    "tests_passed",
+]
 
 
 class RunStarted(_Model):
@@ -233,7 +242,9 @@ class ToolFinished(_Model):
 class RunFinished(_Model):
     """Always the last event, unless the run is aborted by an exception.
 
-    usage is the total for the run. error is set only for "llm_error".
+    usage is the total for the run. error is set only for "llm_error". reason
+    says in one sentence why a run was stopped. summary is the model's final
+    summary: its last reply, or its answer to the wrap-up call.
     """
 
     type: Literal["run_finished"] = "run_finished"
@@ -241,6 +252,8 @@ class RunFinished(_Model):
     steps: int
     usage: Usage
     error: str = ""
+    reason: str = ""
+    summary: str = ""
 
 
 Event = Annotated[

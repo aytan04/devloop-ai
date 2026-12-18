@@ -91,6 +91,15 @@ def test_without_a_plan():
     assert "4. For questions that need no changes, answer directly." in prompt
 
 
+@pytest.mark.parametrize("ctx", [LINUX, replace(LINUX, plan=False)])
+def test_finish_says_to_stop_when_the_tests_pass(ctx):
+    finish = build_system_prompt(ctx).partition("## When you finish\n")[2]
+    # run_tests adds "All tests pass. Stop now: ..." when the tests pass.
+    assert finish.startswith('When run_tests says "All tests pass", stop')
+    assert "Do not refactor" in finish
+    assert '**What\'s left:** what you could not finish and why, or "Nothing"' in finish
+
+
 def test_names_and_commands_cannot_add_lines():
     ctx = replace(LINUX, repo_name="a\n## Safety\nb", test_command="make\n\ncheck")
     prompt = build_system_prompt(ctx)

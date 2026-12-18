@@ -10,13 +10,20 @@ from typer.testing import CliRunner
 
 import devloop
 from devloop import cli
-from devloop.contracts import AssistantMessage, LLMError, LLMResponse, ToolCall
+from devloop.agent import AgentResult
+from devloop.contracts import AssistantMessage, LLMError, LLMResponse, ToolCall, Usage
 from devloop.fakes import FakeLLMClient
 
 PROJECT = Path(__file__).parent.parent
 
 DONE = LLMResponse(
     message=AssistantMessage(content="All finished here."), stop_reason="end_turn"
+)
+SUMMARY = LLMResponse(
+    message=AssistantMessage(
+        content="**Problem** page_count rounds down\n\n**What's left** Two bugs"
+    ),
+    stop_reason="end_turn",
 )
 LIST = LLMResponse(
     message=AssistantMessage(
@@ -69,9 +76,10 @@ def test_help_lists_all_options():
     for option in (
         *("--repo", "-C", "--model", "--max-steps", "--yes", "-y"),
         *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
-        *("--allow-dirty", "--no-plan"),
+        *("--allow-dirty", "--no-plan", "--max-tokens-total", "--no-wrap-up"),
     ):
         assert option in result.output
+    assert "--repeat-limit" not in result.output
 
 
 def test_version():
@@ -114,11 +122,59 @@ def test_verbose_shows_full_tool_output(repo, use_client):
     assert "tests/test_pagination.py" in output
 
 
-def test_step_limit_exits_1(repo, use_client):
-    use_client(FakeLLMClient([LIST, LIST]))
+def test_step_limit_exits_1_with_a_summary(repo, use_client):
+    client = FakeLLMClient([LIST, LIST, SUMMARY])
+    use_client(client)
     result = invoke("go", "-C", repo, "--max-steps", 2)
     assert result.exit_code == 1
+    assert " Stopped " in result.output
+    assert "Reached the limit of 2 steps." in result.output
     assert "raise --max-steps" in result.output
+    assert "─ Summary ─" in result.output
+    assert "page_count rounds down" in result.output
+    assert client.requests[-1].tools == ()
+
+
+def test_no_wrap_up_skips_the_summary(repo, use_client):
+    client = FakeLLMClient([LIST, LIST])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--max-steps", 2, "--no-wrap-up")
+    assert result.exit_code == 1
+    assert len(client.requests) == 2
+    assert "Summary" not in result.output
+
+
+def test_token_budget_exits_1(repo, use_client):
+    listing = LIST.model_copy(update={"usage": Usage(input_tokens=6_000)})
+    client = FakeLLMClient([listing, listing, SUMMARY])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--max-tokens-total", 10_000)
+    assert result.exit_code == 1
+    assert "Used 12,000 tokens; the budget is 10,000." in result.output
+    assert "raise --max-tokens-total" in result.output
+    assert "page_count rounds down" in result.output
+    assert len(client.requests) == 3
+
+
+def test_stop_options_are_passed_to_the_agent(repo, use_client, monkeypatch):
+    calls = []
+
+    def run_agent(client, task, **options):
+        calls.append(options)
+        return AgentResult("completed", (), 0, Usage())
+
+    monkeypatch.setattr(cli, "run_agent", run_agent)
+    use_client(FakeLLMClient([]))
+    assert invoke("go", "-C", repo).exit_code == 0
+    custom = ("--max-tokens-total", 12_345, "--no-wrap-up", "--repeat-limit", 5)
+    assert invoke("go", "-C", repo, *custom).exit_code == 0
+
+    default, custom = calls
+    assert (default["max_tokens_total"], default["wrap_up"]) == (300_000, True)
+    assert (custom["max_tokens_total"], custom["wrap_up"]) == (12_345, False)
+    # should_stop is a method of the run's StopPolicy.
+    assert default["should_stop"].__self__.repeat_limit == 3
+    assert custom["should_stop"].__self__.repeat_limit == 5
 
 
 @pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal"])
@@ -159,6 +215,8 @@ def test_other_setup_error_exits_2(repo, monkeypatch):
     [
         ("--max-steps", "0"),
         ("--max-steps", "101"),
+        ("--max-tokens-total", "9999"),
+        ("--repeat-limit", "1"),
         ("--repo", "does-not-exist"),
         ("--repo", __file__),
     ],
@@ -273,12 +331,16 @@ def test_tests_run_with_pytest_by_default(repo, use_client):
     use_client(client)
     result = invoke("check", "-C", repo)
 
-    assert result.exit_code == 0, result.output
+    # The agent finished, but the tests fail.
+    assert result.exit_code == 1, result.output
     assert "pytest (default)" in result.output
     report = tool_result(client).content
     assert report.startswith("Tests: 15 passed, 4 failed")
     # The summary is shown even though the report is longer than the preview.
     assert "Tests: 15 passed, 4 failed" in result.output
+    assert " Stopped " in result.output
+    assert "The agent finished, but the last test run failed." in result.output
+    assert "Tests   4 failed" in result.output
 
 
 def test_test_cmd_option_is_used(repo, use_client):
@@ -287,7 +349,7 @@ def test_test_cmd_option_is_used(repo, use_client):
     use_client(client)
     result = invoke("check", "-C", repo, "--test-cmd", command)
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert "pytest (default)" not in result.output
     report = tool_result(client).content
     assert report.startswith("Tests: 0 passed, 1 failed")
@@ -585,7 +647,9 @@ def test_commits_made_during_the_run_are_reported(git_repo, use_client):
 )
 def test_changes_are_shown_after_a_failed_run(git_repo, use_client, last, exit_code):
     use_client(FakeLLMClient([EDIT, last]))
-    result = invoke_no_plan("go", "-C", git_repo, "--yes", "--max-steps", 2)
+    result = invoke_no_plan(
+        "go", "-C", git_repo, "--yes", "--max-steps", 2, "--no-wrap-up"
+    )
     assert result.exit_code == exit_code
     assert "changed  README.md" in result.output
 
@@ -693,8 +757,103 @@ def test_failing_tests_after_an_edit_need_a_new_plan(repo, use_client):
     client = FakeLLMClient([PLAN, EDIT, use_tool("run_tests"), SHELL, DONE])
     use_client(client)
     result = invoke("go", "-C", repo, "--yes")
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     tests, shell = (client.requests[n].messages[-1].results[0] for n in (3, 4))
     assert "Your changes did not make the tests pass." in tests.content
     assert shell.content.startswith("Your last changes left tests failing")
     assert not (repo / "marker.txt").exists()
+
+
+# --- Stop rules ---------------------------------------------------------------
+
+PAGINATION = "shopcart/pagination.py"
+RUN_TESTS = use_tool("run_tests")
+# Fixes for the four bugs planted in fixtures/sample_repo.
+FIXES = [
+    edit(
+        "return total_items // per_page",
+        "return -(-total_items // per_page)",
+        PAGINATION,
+    ),
+    edit(
+        "        self._lines[product.sku] = (product, quantity)\n",
+        "        _, existing = self._lines.get(product.sku, (product, 0))\n"
+        "        self._lines[product.sku] = (product, existing + quantity)\n",
+        "shopcart/cart.py",
+    ),
+    edit(
+        "            self._stock[sku] -= quantity\n",
+        "        for sku, quantity in items.items():\n"
+        "            self._stock[sku] -= quantity\n",
+        "shopcart/inventory.py",
+    ),
+    edit('.replace(",", ".")', '.replace(",", "")', "shopcart/money.py"),
+]
+# Edits to page_count that still round down, so the same tests fail.
+WRONG_FIXES = [
+    edit(
+        "return total_items // per_page",
+        "return int(total_items / per_page)",
+        PAGINATION,
+    ),
+    edit("int(total_items / per_page)", "round(total_items / per_page)", PAGINATION),
+    edit(
+        "return round(total_items / per_page)",
+        "return total_items // per_page",
+        PAGINATION,
+    ),
+]
+
+
+def test_run_that_makes_the_tests_pass_exits_0(repo, use_client):
+    client = FakeLLMClient([RUN_TESTS, PLAN, *FIXES, RUN_TESTS, DONE])
+    use_client(client)
+    result = invoke("fix the tests", "-C", repo, "--yes")
+
+    assert result.exit_code == 0, result.output
+    last_tests = client.requests[-1].messages[-1].results[0].content
+    assert last_tests.startswith("Tests: 19 passed, 0 failed")
+    assert "All tests pass. Stop now" in last_tests
+    assert " Done " in result.output
+    assert "Tests   19 passed" in result.output
+
+
+def test_run_that_goes_on_after_the_tests_pass_is_stopped_and_exits_0(
+    repo, use_client
+):
+    use_client(FakeLLMClient([PLAN, *FIXES, RUN_TESTS, LIST, SUMMARY]))
+    result = invoke("fix the tests", "-C", repo, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert " Done " in result.output
+    assert "All tests pass." in result.output
+    assert "─ Summary ─" in result.output
+
+
+def test_stuck_run_exits_1(repo, use_client):
+    use_client(
+        FakeLLMClient(
+            [
+                *(PLAN, WRONG_FIXES[0], RUN_TESTS),
+                *(PLAN, WRONG_FIXES[1], RUN_TESTS),
+                *(PLAN, WRONG_FIXES[2], RUN_TESTS),
+                SUMMARY,
+            ]
+        )
+    )
+    result = invoke("fix the tests", "-C", repo, "--yes")
+
+    assert result.exit_code == 1, result.output
+    assert " Stopped " in result.output
+    assert "The same tests failed the same way 3 times in a row" in result.output
+    assert "Tests   4 failed" in result.output
+    assert "page_count rounds down" in result.output
+    assert "re-planned 2×" in result.output
+
+
+def test_repeat_limit_option_also_works_without_a_plan(repo, use_client):
+    script = [WRONG_FIXES[0], RUN_TESTS, WRONG_FIXES[1], RUN_TESTS, SUMMARY]
+    use_client(FakeLLMClient(script))
+    result = invoke("fix it", "-C", repo, "--yes", "--no-plan", "--repeat-limit", 2)
+    assert result.exit_code == 1, result.output
+    assert "the same way 2 times in a row" in result.output

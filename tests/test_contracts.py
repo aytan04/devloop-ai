@@ -1,15 +1,21 @@
+from typing import get_args
+
 import pytest
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 
 from devloop.contracts import (
     AssistantMessage,
     CaseResult,
+    Event,
     LLMRequest,
     LLMResponse,
+    RunFinished,
     RunResult,
+    RunStatus,
     ToolCall,
     ToolResult,
     ToolResultsMessage,
+    Usage,
     UserMessage,
 )
 
@@ -80,3 +86,30 @@ def test_tool_use_response_needs_a_tool_call():
 def test_run_succeeded(status, outcomes, succeeded):
     cases = tuple(CaseResult(id=str(i), outcome=o) for i, o in enumerate(outcomes))
     assert RunResult(status=status, cases=cases).succeeded is succeeded
+
+
+def test_run_statuses():
+    assert get_args(RunStatus) == (
+        *("completed", "step_limit", "max_tokens", "refusal", "llm_error"),
+        *("token_budget", "stuck", "tests_passed"),
+    )
+    with pytest.raises(ValidationError):
+        RunFinished(status="gave_up", steps=1, usage=Usage())
+
+
+def test_run_finished_carries_a_reason_and_a_summary():
+    event = RunFinished(
+        status="stuck",
+        steps=7,
+        usage=Usage(input_tokens=10, output_tokens=2),
+        reason="The same tests failed the same way 3 times in a row after edits.",
+        summary="**Problem** pagination\n**What's left** Nothing",
+    )
+    assert TypeAdapter(Event).validate_json(event.model_dump_json()) == event
+
+
+def test_run_finished_from_before_reasons_still_loads():
+    event = TypeAdapter(Event).validate_python(
+        {"type": "run_finished", "status": "completed", "steps": 1, "usage": {}}
+    )
+    assert (event.reason, event.summary, event.error) == ("", "", "")
