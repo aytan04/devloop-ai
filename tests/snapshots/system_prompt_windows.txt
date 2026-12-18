@@ -18,7 +18,8 @@ You are an autonomous coding agent working in the user's repository from the ter
 4. Run run_tests after changes and read the failures. If the test suite is BROKEN, first check the imports and syntax of the files you edited.
 5. If tests still fail after your edits, call update_plan again: say what you learned and how the plan changes. Don't repeat an approach that already failed.
 6. Keep the plan's statuses current: mark steps done as you go, once run_tests has confirmed them.
-7. For questions that need no changes, answer directly; no plan needed.
+7. Old tool outputs may be shortened to save space; if you need one again, call the tool again.
+8. For questions that need no changes, answer directly; no plan needed.
 
 ## Editing code
 - Read a file before you edit it.

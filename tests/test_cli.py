@@ -12,7 +12,17 @@ from typer.testing import CliRunner
 import devloop
 from devloop import cli, repomap
 from devloop.agent import AgentResult
-from devloop.contracts import AssistantMessage, LLMError, LLMResponse, ToolCall, Usage
+from devloop.context import ContextTrimmer
+from devloop.contracts import (
+    AssistantMessage,
+    LLMError,
+    LLMResponse,
+    ToolCall,
+    ToolResult,
+    ToolResultsMessage,
+    Usage,
+    UserMessage,
+)
 from devloop.fakes import FakeLLMClient
 from devloop.repomap import estimate_tokens
 
@@ -80,6 +90,7 @@ def test_help_lists_all_options():
         *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
         *("--allow-dirty", "--no-plan", "--max-tokens-total", "--no-wrap-up"),
         *("--repo-map-tokens", "--no-repo-map"),
+        *("--context-high", "--context-low", "--no-trim"),
     ):
         assert option in result.output
     assert "--repeat-limit" not in result.output
@@ -221,6 +232,8 @@ def test_other_setup_error_exits_2(repo, monkeypatch):
         ("--max-tokens-total", "9999"),
         ("--repeat-limit", "1"),
         ("--repo-map-tokens", "-1"),
+        ("--context-high", "4999"),
+        ("--context-low", "0"),
         ("--repo", "does-not-exist"),
         ("--repo", __file__),
     ],
@@ -938,3 +951,120 @@ def test_a_broken_map_does_not_stop_the_run(repo, use_client, monkeypatch):
     assert "repository map" not in client.requests[0].system.lower()
     # list_files does not use the map, so it still works.
     assert "shopcart/cart.py" in tool_result(client).content
+
+
+# --- Context trimming ---------------------------------------------------------
+
+
+def long_history(steps=8, chars=4_000):
+    """A history of about steps * chars / 4 tokens."""
+    messages = [UserMessage(content="go")]
+    for n in range(1, steps + 1):
+        tool_call = ToolCall(id=f"r{n}", name="read_file", input={"path": f"f{n}.py"})
+        lines = (f"f{n} line {i:04d} " + "x" * 30 for i in range(chars // 47))
+        content = "\n".join(lines)
+        messages += [
+            AssistantMessage(tool_calls=(tool_call,)),
+            ToolResultsMessage(results=(ToolResult(call_id=f"r{n}", content=content),)),
+        ]
+    return tuple(messages)
+
+
+def agent_options(monkeypatch, use_client, *args):
+    calls = []
+
+    def run_agent(client, task, **options):
+        calls.append(options)
+        return AgentResult("completed", (), 0, Usage())
+
+    monkeypatch.setattr(cli, "run_agent", run_agent)
+    use_client(FakeLLMClient([]))
+    result = invoke("go", *args)
+    assert result.exit_code == 0, result.output
+    [options] = calls
+    return options
+
+
+def test_trimming_options_are_passed_to_the_agent(repo, use_client, monkeypatch):
+    history = long_history()
+    prepare = agent_options(monkeypatch, use_client, "-C", repo)["prepare_messages"]
+    # About 8,000 tokens is under the default high mark of 60,000.
+    assert prepare(history, "") is history
+
+    options = ("--context-high", 5_000, "--context-low", 3_000)
+    prepare = agent_options(monkeypatch, use_client, "-C", repo, *options)[
+        "prepare_messages"
+    ]
+    sent = prepare(history, "")
+    assert sent is not history
+    expected = ContextTrimmer(high_tokens=5_000, low_tokens=3_000)(history, "")
+    assert sent == expected
+
+
+def test_no_trim_passes_the_history_unchanged(repo, use_client, monkeypatch):
+    history = long_history(steps=40)
+    options = ("-C", repo, "--no-trim", "--context-high", 5_000, "--context-low", 3_000)
+    prepare = agent_options(monkeypatch, use_client, *options)["prepare_messages"]
+    assert prepare(history, "") is history
+    assert prepare((*history, UserMessage(content="STOP.")), "")[-1].content == "STOP."
+
+
+def test_the_prompt_mentions_trimming_only_when_it_is_on(repo, use_client):
+    for options, mentioned in [((), True), (("--no-trim",), False)]:
+        client = FakeLLMClient([DONE])
+        use_client(client)
+        invoke("go", "-C", repo, *options)
+        assert ("Old tool outputs may be shortened" in client.requests[0].system) is (
+            mentioned
+        )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--context-low", "60000"),
+        ("--context-high", "20000"),
+        ("--context-high", "5000", "--context-low", "5000"),
+        ("--context-low", "70000", "--no-trim"),
+    ],
+)
+def test_context_low_must_be_less_than_context_high(repo, use_client, args):
+    models = use_client(FakeLLMClient([DONE]))
+    result = invoke("go", "-C", repo, *args)
+    assert result.exit_code == 2
+    assert "Invalid value for '--context-low'" in result.output
+    assert "must be less than --context-high" in result.output
+    assert models == []
+
+
+def test_trims_are_reported(repo, use_client):
+    lines = [f"line {n:03d}: " + "some text " * 7 for n in range(100)]
+    (repo / "big.txt").write_text("\n".join(lines) + "\n")
+    read_big = use_tool("read_file", path="big.txt")
+    options = ("-C", repo, "--context-high", 5_000, "--context-low", 3_000)
+
+    client = FakeLLMClient([read_big] * 6 + [DONE])
+    use_client(client)
+    result = invoke("read it", *options, "--verbose")
+    assert result.exit_code == 0, result.output
+    # Each read is about 2,300 tokens, and the last three steps are kept, so
+    # one old read is trimmed in each of the last batches.
+    batch = r"Context trimmed: 1 old output, ~[\d,]+ tokens saved\n"
+    batches = re.findall(batch, result.output)
+    assert len(batches) >= 2
+    assert " Done " in result.output
+    panel_row = rf"Context +trimmed {len(batches)} outputs \(~\dk tokens saved\)"
+    assert re.search(panel_row, result.output)
+    sent = client.requests[-1].messages[2].results[0].content
+    assert "[Trimmed to save space: 98 more lines" in sent
+
+    use_client(FakeLLMClient([read_big] * 6 + [DONE]))
+    result = invoke("read it", *options)
+    assert "Context trimmed" not in result.output
+    assert re.search(rf"Context +trimmed {len(batches)} outputs", result.output)
+
+    # Nothing is said when nothing was trimmed.
+    use_client(FakeLLMClient([read_big, DONE]))
+    result = invoke("read it", *options, "--verbose")
+    assert result.exit_code == 0, result.output
+    assert "Context" not in result.output

@@ -12,6 +12,7 @@ class PromptContext:
 
     plan says whether the agent has the update_plan tool and must use it.
     repo_map is the text of the repository map, or "" for none.
+    trims_context says whether old tool outputs may be shortened.
     """
 
     repo_name: str
@@ -23,6 +24,7 @@ class PromptContext:
     max_steps: int
     plan: bool = True
     repo_map: str = ""
+    trims_context: bool = True
 
     @classmethod
     def detect(
@@ -34,6 +36,7 @@ class PromptContext:
         max_steps: int,
         plan: bool = True,
         repo_map: str = "",
+        trims_context: bool = True,
     ) -> "PromptContext":
         """Fill in the facts about this computer."""
         system = platform.system()
@@ -47,6 +50,7 @@ class PromptContext:
             max_steps=max_steps,
             plan=plan,
             repo_map=repo_map,
+            trims_context=trims_context,
         )
 
 
@@ -160,6 +164,11 @@ def _how_to_work(ctx: PromptContext) -> str:
             "Keep the plan's statuses current: mark steps done as you go, once "
             "run_tests has confirmed them.",
         ]
+    if ctx.trims_context:
+        steps.append(
+            "Old tool outputs may be shortened to save space; if you need one "
+            "again, call the tool again."
+        )
     steps.append(
         "For questions that need no changes, answer directly"
         + ("; no plan needed." if ctx.plan else ".")

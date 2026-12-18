@@ -15,10 +15,18 @@ from rich.panel import Panel
 from rich.text import Text
 
 from devloop import __version__
-from devloop.agent import run_agent
+from devloop.agent import PrepareMessages, run_agent
 from devloop.approval import Approver
 from devloop.config import ConfigError, load_config
-from devloop.contracts import Event, LLMClient, RunFinished, RunResult, RunStatus
+from devloop.context import ContextTrimmer, keep_all
+from devloop.contracts import (
+    Event,
+    LLMClient,
+    Message,
+    RunFinished,
+    RunResult,
+    RunStatus,
+)
 from devloop.edit_tools import make_edit_tools
 from devloop.fileutil import clip, count
 from devloop.gemini import GeminiClient
@@ -164,6 +172,30 @@ def run(
             "--no-repo-map", help="Leave the map of the repository out of the prompt."
         ),
     ] = False,
+    context_high: Annotated[
+        int,
+        typer.Option(
+            "--context-high",
+            min=5_000,
+            help="Shorten old tool outputs when the history sent to the model "
+            "grows past about this many tokens.",
+        ),
+    ] = 60_000,
+    context_low: Annotated[
+        int,
+        typer.Option(
+            "--context-low",
+            min=1,
+            help="When shortening, go on until the history is at most about this "
+            "many tokens. Must be less than --context-high.",
+        ),
+    ] = 35_000,
+    no_trim: Annotated[
+        bool,
+        typer.Option(
+            "--no-trim", help="Always send the model the whole history, untrimmed."
+        ),
+    ] = False,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Show full tool output and token usage."),
@@ -179,6 +211,12 @@ def run(
     ] = False,
 ) -> None:
     """Run the devloop agent on a repository."""
+    if context_low >= context_high:
+        raise typer.BadParameter(
+            f"{context_low} must be less than --context-high ({context_high}). "
+            "Set --context-low too when you lower --context-high.",
+            param_hint="'--context-low'",
+        )
     errors = Console(stderr=True)
     try:
         workspace = Workspace(repo)
@@ -229,10 +267,18 @@ def run(
     else:
         tools = guard_tools([*tools, make_plan_tool(state)], state, policy)
 
+    trimmer = (
+        None
+        if no_trim
+        else ContextTrimmer(high_tokens=context_high, low_tokens=context_low)
+    )
+
     def on_event(event: Event) -> None:
         if isinstance(event, RunFinished):
             # The panel at the end shows the tests, which the event leaves out.
             renderer.set_test_result(policy.last_result)
+            if trimmer is not None:
+                renderer.set_context_stats(trimmer.trimmed_count, trimmer.saved_tokens)
         renderer(event)
 
     context = PromptContext.detect(
@@ -242,6 +288,7 @@ def run(
         max_steps=max_steps,
         plan=not no_plan,
         repo_map=repo_map.text if repo_map else "",
+        trims_context=not no_trim,
     )
     try:
         result = run_agent(
@@ -254,6 +301,9 @@ def run(
             should_stop=policy.should_stop,
             wrap_up=not no_wrap_up,
             max_tokens_total=max_tokens_total,
+            prepare_messages=keep_all
+            if trimmer is None
+            else _reporting(trimmer, renderer),
         )
         _print_outcome(console, workspace.root, before, approver, state)
     except KeyboardInterrupt:
@@ -268,6 +318,29 @@ def run(
     finally:
         renderer.close()
     raise typer.Exit(_exit_code(result.status, policy.last_result))
+
+
+def _reporting(
+    trimmer: ContextTrimmer, renderer: EventRenderer
+) -> PrepareMessages:
+    """Return the trimmer, wrapped to tell the renderer about each batch it trims."""
+
+    def prepare_messages(
+        messages: tuple[Message, ...], system: str
+    ) -> tuple[Message, ...]:
+        count, saved, events = (
+            trimmer.trimmed_count,
+            trimmer.saved_tokens,
+            trimmer.trim_events,
+        )
+        view = trimmer(messages, system)
+        if trimmer.trim_events > events:
+            renderer.context_trimmed(
+                trimmer.trimmed_count - count, trimmer.saved_tokens - saved
+            )
+        return view
+
+    return prepare_messages
 
 
 def _exit_code(status: RunStatus, tests: RunResult | None) -> int:
