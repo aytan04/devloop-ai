@@ -80,6 +80,13 @@ def test_header_shows_the_test_command():
     assert "Tests" not in render(RunStarted(task="go"))
 
 
+def test_header_shows_the_repo_map():
+    assert "Repo map  13 files · ~367 tokens" in render(
+        RunStarted(task="go"), repo_map="13 files · ~367 tokens"
+    )
+    assert "Repo map" not in render(RunStarted(task="go"))
+
+
 def test_step_rule():
     assert "─ Step 3 ─" in render(StepStarted(step=3))
 

@@ -1,4 +1,5 @@
 import io
+import re
 import shlex
 import shutil
 import subprocess
@@ -9,10 +10,11 @@ import pytest
 from typer.testing import CliRunner
 
 import devloop
-from devloop import cli
+from devloop import cli, repomap
 from devloop.agent import AgentResult
 from devloop.contracts import AssistantMessage, LLMError, LLMResponse, ToolCall, Usage
 from devloop.fakes import FakeLLMClient
+from devloop.repomap import estimate_tokens
 
 PROJECT = Path(__file__).parent.parent
 
@@ -77,6 +79,7 @@ def test_help_lists_all_options():
         *("--repo", "-C", "--model", "--max-steps", "--yes", "-y"),
         *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
         *("--allow-dirty", "--no-plan", "--max-tokens-total", "--no-wrap-up"),
+        *("--repo-map-tokens", "--no-repo-map"),
     ):
         assert option in result.output
     assert "--repeat-limit" not in result.output
@@ -217,6 +220,7 @@ def test_other_setup_error_exits_2(repo, monkeypatch):
         ("--max-steps", "101"),
         ("--max-tokens-total", "9999"),
         ("--repeat-limit", "1"),
+        ("--repo-map-tokens", "-1"),
         ("--repo", "does-not-exist"),
         ("--repo", __file__),
     ],
@@ -857,3 +861,80 @@ def test_repeat_limit_option_also_works_without_a_plan(repo, use_client):
     result = invoke("fix it", "-C", repo, "--yes", "--no-plan", "--repeat-limit", 2)
     assert result.exit_code == 1, result.output
     assert "the same way 2 times in a row" in result.output
+
+
+# --- Repository map -----------------------------------------------------------
+
+
+def header_row(output, label):
+    return next(line for line in output.splitlines() if f" {label} " in line)
+
+
+def test_the_system_prompt_has_a_map_of_the_repo(repo, use_client):
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    system = client.requests[0].system
+    assert "\n## Repository map\n" in system
+    assert "\nRepository map: 13 files\n" in system
+    assert "\n    def page_count(total_items, per_page) -> int\n" in system
+    row = header_row(result.output, "Repo map")
+    assert re.search(r"Repo map +13 files · ~\d+ tokens ", row)
+    assert "level" not in row
+
+
+def test_verbose_shows_the_level_of_the_map(repo, use_client):
+    use_client(FakeLLMClient([DONE]))
+    output = invoke("go", "-C", repo, "-v").output
+    assert re.search(r"13 files · ~\d+ tokens · level 1 ", header_row(output, "Repo map"))
+
+
+@pytest.mark.parametrize("option", [["--no-repo-map"], ["--repo-map-tokens", 0]])
+def test_the_map_can_be_turned_off(repo, use_client, option):
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, *option)
+
+    assert result.exit_code == 0, result.output
+    assert "repository map" not in client.requests[0].system.lower()
+    assert re.search(r"Repo map +off ", header_row(result.output, "Repo map"))
+
+
+def test_the_map_is_made_for_the_task_within_its_budget(repo, use_client, monkeypatch):
+    calls = []
+    build = cli.build_repo_map
+
+    def spy(workspace, **options):
+        calls.append(options)
+        return build(workspace, **options)
+
+    monkeypatch.setattr(cli, "build_repo_map", spy)
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    invoke("fix the page count", "-C", repo, "--repo-map-tokens", 100)
+
+    assert calls == [{"task": "fix the page count", "budget_tokens": 100}]
+    system = client.requests[0].system
+    repo_map = system.partition("```text\n")[2].partition("\n```")[0]
+    assert repo_map.startswith("Repository map: 13 files, symbols for ")
+    assert "\n    def page_count\n" in repo_map
+    assert estimate_tokens(repo_map) <= 100
+
+
+def test_a_broken_map_does_not_stop_the_run(repo, use_client, monkeypatch):
+    def broken(workspace, start_dir):
+        raise RuntimeError("disk\non fire")
+
+    monkeypatch.setattr(repomap, "iter_files", broken)
+    client = FakeLLMClient([LIST, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    assert "Repo map skipped: RuntimeError: disk on fire\n" in result.output
+    assert re.search(r"Repo map +off ", header_row(result.output, "Repo map"))
+    assert "repository map" not in client.requests[0].system.lower()
+    # list_files does not use the map, so it still works.
+    assert "shopcart/cart.py" in tool_result(client).content

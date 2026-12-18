@@ -20,6 +20,7 @@ from devloop.approval import Approver
 from devloop.config import ConfigError, load_config
 from devloop.contracts import Event, LLMClient, RunFinished, RunResult, RunStatus
 from devloop.edit_tools import make_edit_tools
+from devloop.fileutil import clip, count
 from devloop.gemini import GeminiClient
 from devloop.gitstate import GitStatus, git_status
 from devloop.plan import (
@@ -32,6 +33,7 @@ from devloop.plan import (
 from devloop.prompts import PromptContext, build_system_prompt
 from devloop.read_tools import make_read_tools
 from devloop.render import EventRenderer, clean_text
+from devloop.repomap import RepoMap, build_repo_map
 from devloop.runner import SubprocessRunner
 from devloop.shell_tools import make_shell_tools
 from devloop.stop import StopPolicy, run_succeeded
@@ -147,6 +149,21 @@ def run(
             "row after edits.",
         ),
     ] = 3,
+    repo_map_tokens: Annotated[
+        int,
+        typer.Option(
+            "--repo-map-tokens",
+            min=0,
+            help="Most tokens for the map of the repository's files and symbols "
+            "in the system prompt. 0 turns the map off.",
+        ),
+    ] = 2000,
+    no_repo_map: Annotated[
+        bool,
+        typer.Option(
+            "--no-repo-map", help="Leave the map of the repository out of the prompt."
+        ),
+    ] = False,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Show full tool output and token usage."),
@@ -174,6 +191,8 @@ def run(
             raise typer.Exit(_SETUP_ERROR)
         before = git_status(workspace.root)
         _check_git_status(errors, before, allow_dirty)
+        budget = 0 if no_repo_map else repo_map_tokens
+        repo_map = _make_repo_map(errors, workspace, task, budget)
         client = make_client(model)
     except ConfigError as exc:
         # Soft wrap, so a long file path is not broken in two.
@@ -194,6 +213,7 @@ def run(
         max_steps=max_steps,
         auto_approve=yes,
         tests=config.test_command or "pytest (default)",
+        repo_map=_describe_repo_map(repo_map, verbose),
     )
     approver = None if yes else Approver(console, before_prompt=renderer.close)
     state = PlanState()
@@ -221,6 +241,7 @@ def run(
         asks_approval=not yes,
         max_steps=max_steps,
         plan=not no_plan,
+        repo_map=repo_map.text if repo_map else "",
     )
     try:
         result = run_agent(
@@ -254,6 +275,32 @@ def _exit_code(status: RunStatus, tests: RunResult | None) -> int:
     if code == 0 and not run_succeeded(status, tests):
         return 1
     return code
+
+
+def _make_repo_map(
+    errors: Console, workspace: Workspace, task: str, budget: int
+) -> RepoMap | None:
+    """Return the map for the system prompt, or None if it is off or failed."""
+    if budget == 0:
+        return None
+    try:
+        return build_repo_map(workspace, task=task, budget_tokens=budget)
+    # The map only helps the agent, so no error in it may stop a run.
+    except Exception as exc:  # noqa: BLE001
+        detail = " ".join(str(exc).split())
+        reason = f"{type(exc).__name__}: {detail}" if detail else type(exc).__name__
+        message = f"Repo map skipped: {clip(reason, 200)}"
+        errors.print(Text(clean_text(message), "yellow"), soft_wrap=True)
+        return None
+
+
+def _describe_repo_map(repo_map: RepoMap | None, verbose: bool) -> str:
+    """The header's Repo map row: how big the map is, or "off"."""
+    if repo_map is None:
+        return "off"
+    files = count(repo_map.files_total, "file", "files")
+    size = f"{files} · ~{repo_map.est_tokens:,} tokens"
+    return f"{size} · level {repo_map.level}" if verbose else size
 
 
 def _check_git_status(
