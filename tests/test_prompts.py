@@ -101,7 +101,20 @@ def test_without_a_plan():
     prompt = build_system_prompt(replace(LINUX, plan=False))
     assert "update_plan" not in prompt
     assert "no plan needed" not in prompt
-    assert "4. For questions that need no changes, answer directly." in prompt
+    assert "5. For questions that need no changes, answer directly." in prompt
+
+
+TRIM_NOTE = (
+    "Old tool outputs may be shortened to save space; if you need one again, call "
+    "the tool again."
+)
+
+
+def test_trimming_is_mentioned_only_when_it_is_on():
+    assert f"7. {TRIM_NOTE}\n8. For questions" in build_system_prompt(LINUX)
+    prompt = build_system_prompt(replace(LINUX, trims_context=False))
+    assert "shortened" not in prompt
+    assert "7. For questions that need no changes" in prompt
 
 
 @pytest.mark.parametrize("ctx", [LINUX, replace(LINUX, plan=False)])

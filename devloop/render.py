@@ -91,6 +91,8 @@ class EventRenderer:
         self._tests = tests
         self._repo_map = repo_map
         self._test_result: RunResult | None = None
+        self._trimmed_outputs = 0
+        self._saved_tokens = 0
         self._spinner: Status | None = None
         # Results only carry the call id, so remember the calls.
         self._calls: dict[str, ToolCall] = {}
@@ -101,6 +103,20 @@ class EventRenderer:
     def set_test_result(self, result: RunResult | None) -> None:
         """Set the last test result, for the panel at the end. None if none ran."""
         self._test_result = result
+
+    def set_context_stats(self, trimmed_outputs: int, saved_tokens: int) -> None:
+        """Set how many old outputs the run trimmed, for the panel at the end."""
+        self._trimmed_outputs = trimmed_outputs
+        self._saved_tokens = saved_tokens
+
+    def context_trimmed(self, outputs: int, saved_tokens: int) -> None:
+        """Report a batch of trimmed outputs. Shown only in verbose mode."""
+        if self._verbose:
+            noun = "output" if outputs == 1 else "outputs"
+            message = (
+                f"Context trimmed: {outputs} old {noun}, ~{saved_tokens:,} tokens saved"
+            )
+            self._console.print(Text(message, "dim"))
 
     def __call__(self, event: Event) -> None:
         match event:
@@ -233,6 +249,15 @@ class EventRenderer:
             ("Steps", str(event.steps)),
             ("Tokens", _format_usage(event.usage)),
         ]
+        if self._trimmed_outputs:
+            noun = "output" if self._trimmed_outputs == 1 else "outputs"
+            rows.append(
+                (
+                    "Context",
+                    f"trimmed {self._trimmed_outputs} {noun} "
+                    f"(~{_short_number(self._saved_tokens)} tokens saved)",
+                )
+            )
         if event.error:
             rows.insert(0, ("Error", event.error))
         parts: list[RenderableType] = [Text(clean_text(reason)), Text(), _table(rows)]
@@ -265,6 +290,11 @@ def _format_arg(value: JsonValue) -> str:
 
 def _format_usage(usage: Usage) -> str:
     return f"{usage.input_tokens:,} in, {usage.output_tokens:,} out"
+
+
+def _short_number(number: int) -> str:
+    """Like 58k for 58,400."""
+    return f"{number / 1000:.0f}k" if number >= 1000 else str(number)
 
 
 def _format_tests(result: RunResult | None) -> str:

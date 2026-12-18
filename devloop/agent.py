@@ -38,6 +38,9 @@ _WRAP_UP = (
 
 InputT = TypeVar("InputT", bound=BaseModel)
 
+# Given the history and the system prompt, returns the messages to send.
+PrepareMessages = Callable[[tuple[Message, ...], str], tuple[Message, ...]]
+
 
 class ToolError(Exception):
     """Raised by a tool to report a failure that the model should see."""
@@ -105,6 +108,7 @@ def run_agent(
     should_stop: Callable[[int, Usage], StopDecision | None] = lambda step, usage: None,
     wrap_up: bool = True,
     max_tokens_total: int | None = None,
+    prepare_messages: PrepareMessages = lambda messages, system: messages,
 ) -> AgentResult:
     """Work on the task until the model stops, or the run is stopped.
 
@@ -117,6 +121,11 @@ def run_agent(
     When a run is stopped and wrap_up is true, the model is asked for a summary
     in one more call, without tools. That call is not a step, tool calls in its
     reply are never run, and if it fails the run ends without a summary.
+
+    Every request, the wrap-up call's too, sends prepare_messages(history,
+    system) instead of the history itself, for example to shorten old tool
+    outputs. The history and AgentResult.messages stay complete. An exception
+    from prepare_messages is a bug, so it aborts the run.
     """
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
@@ -164,7 +173,7 @@ def run_agent(
             )
             request = LLMRequest(
                 system=system,
-                messages=(*messages, prompt),
+                messages=prepare_messages((*messages, prompt), system),
                 max_tokens=WRAP_UP_MAX_TOKENS,
             )
             try:
@@ -186,7 +195,7 @@ def run_agent(
         on_event(StepStarted(step=step))
         request = LLMRequest(
             system=system,
-            messages=tuple(messages),
+            messages=prepare_messages(tuple(messages), system),
             tools=specs,
             max_tokens=max_tokens,
         )

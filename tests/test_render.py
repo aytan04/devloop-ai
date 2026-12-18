@@ -435,3 +435,42 @@ def test_refused_plan_shows_the_error():
     assert "✗ stored" in output
     assert "─ Plan ─" not in output
     assert "steps=" not in output
+
+
+# --- Context trimming ---------------------------------------------------------
+
+
+def render_trims(*batches, verbose=False, total=None):
+    console = Console(record=True, width=100, color_system=None, file=io.StringIO())
+    renderer = EventRenderer(console, verbose=verbose)
+    for outputs, saved in batches:
+        renderer.context_trimmed(outputs, saved)
+    if total is not None:
+        renderer.set_context_stats(*total)
+    renderer(RunFinished(status="completed", steps=3, usage=Usage()))
+    return console.export_text()
+
+
+def test_trims_are_reported_in_verbose_mode_only():
+    batches = [(7, 41_000), (1, 900)]
+    output = render_trims(*batches, verbose=True)
+    assert "Context trimmed: 7 old outputs, ~41,000 tokens saved\n" in output
+    assert "Context trimmed: 1 old output, ~900 tokens saved\n" in output
+    assert "Context trimmed" not in render_trims(*batches)
+
+
+@pytest.mark.parametrize(
+    "total, row",
+    [
+        ((12, 58_400), "Context  trimmed 12 outputs (~58k tokens saved)"),
+        ((1, 1_499), "Context  trimmed 1 output (~1k tokens saved)"),
+        ((2, 640), "Context  trimmed 2 outputs (~640 tokens saved)"),
+    ],
+)
+def test_panel_shows_the_trimmed_outputs(total, row):
+    assert row in render_trims(total=total)
+
+
+def test_panel_says_nothing_about_trims_without_any():
+    assert "Context" not in render_trims(total=(0, 0))
+    assert "Context" not in render_trims()
