@@ -219,7 +219,7 @@ def _list_files(workspace: Workspace, args: ListFilesInput) -> str:
             f"'{shown}' is a file, not a directory. Use read_file to read it."
         )
 
-    files = _iter_files(workspace, directory)
+    files = iter_files(workspace, directory)
     if args.pattern is not None:
         files = [name for name in files if _glob_match(name, args.pattern)]
         if not files:
@@ -253,7 +253,7 @@ def _search(workspace: Workspace, args: SearchInput) -> str:
     if single_file:
         names = [workspace.relative(target)]
     elif target.is_dir():
-        names = _iter_files(workspace, target)
+        names = iter_files(workspace, target)
     else:
         raise ToolError(
             f"'{shown}' is not a regular file, so it cannot be searched. "
@@ -292,12 +292,13 @@ def _search(workspace: Workspace, args: SearchInput) -> str:
 # --- File listing -------------------------------------------------------------
 
 
-def _iter_files(workspace: Workspace, start_dir: Path) -> list[str]:
+def iter_files(workspace: Workspace, start_dir: Path) -> list[str]:
     """Return the files under start_dir as sorted repo-relative POSIX paths.
 
     Asks git when the root is a git repo, so every .gitignore is followed, and
     otherwise walks the folders, following only the root .gitignore. Paths that
-    workspace.resolve rejects or cannot check are left out.
+    workspace.resolve rejects or cannot check are left out. These are the files
+    that list_files and search see, and that the repository map shows.
     """
     names = _git_files(workspace.root)
     if names is None:
@@ -314,6 +315,10 @@ def _iter_files(workspace: Workspace, start_dir: Path) -> list[str]:
         except (PathError, OSError):
             continue  # For example, a symlink that points out of the repo.
     return sorted(files)
+
+
+# The name iter_files had before the repository map needed it.
+_iter_files = iter_files
 
 
 def _git_files(root: Path) -> list[str] | None:

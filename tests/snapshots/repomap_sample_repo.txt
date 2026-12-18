@@ -1,0 +1,48 @@
+Repository map: 13 files
+shopcart/
+  __init__.py
+  cart.py
+    class Cart
+      def __init__(self)
+      def add(self, product, quantity=1) -> None
+      def quantities(self) -> dict[str, int]
+      def subtotal(self) -> int
+      def total(self, discount_percent=0) -> int
+  catalog.py
+    @dataclass class Product
+    def load_catalog(csv_text) -> dict[str, Product]
+  inventory.py
+    class OutOfStock
+    class Inventory
+      def __init__(self, stock)
+      def available(self, sku) -> int
+      def reserve(self, items) -> None
+  money.py
+    def parse_price(text) -> int
+    def format_price(cents) -> str
+  pagination.py
+    def page_count(total_items, per_page) -> int
+    def paginate(items, page, per_page) -> list
+tests/
+  test_cart.py
+    def test_subtotal()
+    def test_adding_same_product_accumulates_quantity()
+    def test_total_with_discount()
+    def test_add_rejects_invalid_quantity(quantity)
+  test_catalog.py
+    def test_load_catalog()
+    def test_load_catalog_with_thousands_separator()
+  test_inventory.py
+    def test_reserve_reduces_stock()
+    def test_reserve_unknown_sku()
+    def test_failed_reservation_leaves_stock_unchanged()
+  test_money.py
+    def test_parse_price(text, cents)
+    def test_format_price()
+  test_pagination.py
+    def test_page_count_exact_fit()
+    def test_page_count_includes_partial_last_page()
+    def test_paginate_last_page()
+    def test_page_count_rejects_invalid_page_size()
+pyproject.toml
+README.md

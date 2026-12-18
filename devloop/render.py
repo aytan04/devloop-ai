@@ -80,6 +80,7 @@ class EventRenderer:
         max_steps: int | None = None,
         auto_approve: bool = False,
         tests: str | None = None,
+        repo_map: str | None = None,
     ):
         self._console = console
         self._verbose = verbose
@@ -88,6 +89,7 @@ class EventRenderer:
         self._max_steps = max_steps
         self._auto_approve = auto_approve
         self._tests = tests
+        self._repo_map = repo_map
         self._test_result: RunResult | None = None
         self._spinner: Status | None = None
         # Results only carry the call id, so remember the calls.
@@ -149,6 +151,8 @@ class EventRenderer:
             rows.append(("Tests", self._tests))
         if self._max_steps is not None:
             rows.append(("Max steps", str(self._max_steps)))
+        if self._repo_map is not None:
+            rows.append(("Repo map", self._repo_map))
         self._console.print(Panel(_table(rows), title="devloop", border_style="blue"))
 
     def _reply(self, event: ModelReplied) -> None:
