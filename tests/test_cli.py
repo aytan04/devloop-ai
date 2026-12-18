@@ -1,3 +1,5 @@
+import io
+import re
 import shlex
 import shutil
 import subprocess
@@ -8,15 +10,32 @@ import pytest
 from typer.testing import CliRunner
 
 import devloop
-from devloop import cli
-from devloop.contracts import AssistantMessage, LLMError, LLMResponse, ToolCall
+from devloop import cli, repomap
+from devloop.agent import AgentResult
+from devloop.context import ContextTrimmer
+from devloop.contracts import (
+    AssistantMessage,
+    LLMError,
+    LLMResponse,
+    ToolCall,
+    ToolResult,
+    ToolResultsMessage,
+    Usage,
+    UserMessage,
+)
 from devloop.fakes import FakeLLMClient
-from devloop.prompts import DEFAULT_SYSTEM_PROMPT
+from devloop.repomap import estimate_tokens
 
 PROJECT = Path(__file__).parent.parent
 
 DONE = LLMResponse(
     message=AssistantMessage(content="All finished here."), stop_reason="end_turn"
+)
+SUMMARY = LLMResponse(
+    message=AssistantMessage(
+        content="**Problem** page_count rounds down\n\n**What's left** Two bugs"
+    ),
+    stop_reason="end_turn",
 )
 LIST = LLMResponse(
     message=AssistantMessage(
@@ -31,10 +50,12 @@ def environment(monkeypatch):
     monkeypatch.setenv("COLUMNS", "100")
     for name in ("GEMINI_API_KEY", "DEVLOOP_MODEL", "FORCE_COLOR"):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: True)
 
 
 @pytest.fixture
 def repo(tmp_path):
+    """A copy of the sample repo that is not a git repository."""
     return shutil.copytree(PROJECT / "fixtures" / "sample_repo", tmp_path / "repo")
 
 
@@ -56,14 +77,23 @@ def invoke(*args, input=None):
     return CliRunner().invoke(cli.app, [str(arg) for arg in args], input=input)
 
 
+def invoke_no_plan(*args, input=None):
+    """For scripts that change files right away, in tests that are not about plans."""
+    return invoke(*args, "--no-plan", input=input)
+
+
 def test_help_lists_all_options():
     result = invoke("--help")
     assert result.exit_code == 0
     for option in (
         *("--repo", "-C", "--model", "--max-steps", "--yes", "-y"),
         *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
+        *("--allow-dirty", "--no-plan", "--max-tokens-total", "--no-wrap-up"),
+        *("--repo-map-tokens", "--no-repo-map"),
+        *("--context-high", "--context-low", "--no-trim"),
     ):
         assert option in result.output
+    assert "--repeat-limit" not in result.output
 
 
 def test_version():
@@ -93,7 +123,7 @@ def test_successful_run(repo, use_client):
     assert "list_files" in result.output
     assert "README.md" in result.output
     assert "All finished here." in result.output
-    assert client.requests[0].system == DEFAULT_SYSTEM_PROMPT
+    assert client.requests[0].system.startswith("## Role")
     assert "shopcart/cart.py" in client.requests[1].messages[-1].results[0].content
 
 
@@ -106,11 +136,59 @@ def test_verbose_shows_full_tool_output(repo, use_client):
     assert "tests/test_pagination.py" in output
 
 
-def test_step_limit_exits_1(repo, use_client):
-    use_client(FakeLLMClient([LIST, LIST]))
+def test_step_limit_exits_1_with_a_summary(repo, use_client):
+    client = FakeLLMClient([LIST, LIST, SUMMARY])
+    use_client(client)
     result = invoke("go", "-C", repo, "--max-steps", 2)
     assert result.exit_code == 1
+    assert " Stopped " in result.output
+    assert "Reached the limit of 2 steps." in result.output
     assert "raise --max-steps" in result.output
+    assert "─ Summary ─" in result.output
+    assert "page_count rounds down" in result.output
+    assert client.requests[-1].tools == ()
+
+
+def test_no_wrap_up_skips_the_summary(repo, use_client):
+    client = FakeLLMClient([LIST, LIST])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--max-steps", 2, "--no-wrap-up")
+    assert result.exit_code == 1
+    assert len(client.requests) == 2
+    assert "Summary" not in result.output
+
+
+def test_token_budget_exits_1(repo, use_client):
+    listing = LIST.model_copy(update={"usage": Usage(input_tokens=6_000)})
+    client = FakeLLMClient([listing, listing, SUMMARY])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--max-tokens-total", 10_000)
+    assert result.exit_code == 1
+    assert "Used 12,000 tokens; the budget is 10,000." in result.output
+    assert "raise --max-tokens-total" in result.output
+    assert "page_count rounds down" in result.output
+    assert len(client.requests) == 3
+
+
+def test_stop_options_are_passed_to_the_agent(repo, use_client, monkeypatch):
+    calls = []
+
+    def run_agent(client, task, **options):
+        calls.append(options)
+        return AgentResult("completed", (), 0, Usage())
+
+    monkeypatch.setattr(cli, "run_agent", run_agent)
+    use_client(FakeLLMClient([]))
+    assert invoke("go", "-C", repo).exit_code == 0
+    custom = ("--max-tokens-total", 12_345, "--no-wrap-up", "--repeat-limit", 5)
+    assert invoke("go", "-C", repo, *custom).exit_code == 0
+
+    default, custom = calls
+    assert (default["max_tokens_total"], default["wrap_up"]) == (300_000, True)
+    assert (custom["max_tokens_total"], custom["wrap_up"]) == (12_345, False)
+    # should_stop is a method of the run's StopPolicy.
+    assert default["should_stop"].__self__.repeat_limit == 3
+    assert custom["should_stop"].__self__.repeat_limit == 5
 
 
 @pytest.mark.parametrize("stop_reason", ["max_tokens", "refusal"])
@@ -151,6 +229,11 @@ def test_other_setup_error_exits_2(repo, monkeypatch):
     [
         ("--max-steps", "0"),
         ("--max-steps", "101"),
+        ("--max-tokens-total", "9999"),
+        ("--repeat-limit", "1"),
+        ("--repo-map-tokens", "-1"),
+        ("--context-high", "4999"),
+        ("--context-low", "0"),
         ("--repo", "does-not-exist"),
         ("--repo", __file__),
     ],
@@ -183,7 +266,7 @@ def test_ctrl_c_exits_130(repo, use_client):
             raise KeyboardInterrupt
 
     use_client(InterruptedClient())
-    result = invoke("go", "-C", repo)
+    result = invoke_no_plan("go", "-C", repo)
     assert result.exit_code == 130
     assert "Interrupted" in result.output
     assert "Traceback" not in result.output
@@ -216,7 +299,7 @@ def test_changes_are_applied_only_when_approved(repo, use_client, answer, applie
     before = (repo / "README.md").read_text()
     client = FakeLLMClient([EDIT, DONE])
     use_client(client)
-    result = invoke("rename it", "-C", repo, input=answer)
+    result = invoke_no_plan("rename it", "-C", repo, input=answer)
 
     assert result.exit_code == 0, result.output
     assert "Edit README.md" in result.output
@@ -231,7 +314,7 @@ def test_changes_are_applied_only_when_approved(repo, use_client, answer, applie
 
 def test_yes_applies_changes_without_asking(repo, use_client):
     use_client(FakeLLMClient([EDIT, DONE]))
-    result = invoke("rename it", "-C", repo, "--yes")
+    result = invoke_no_plan("rename it", "-C", repo, "--yes")
     assert result.exit_code == 0, result.output
     assert "Apply this change?" not in result.output
     assert "new[/red] title" in (repo / "README.md").read_text()
@@ -265,12 +348,16 @@ def test_tests_run_with_pytest_by_default(repo, use_client):
     use_client(client)
     result = invoke("check", "-C", repo)
 
-    assert result.exit_code == 0, result.output
+    # The agent finished, but the tests fail.
+    assert result.exit_code == 1, result.output
     assert "pytest (default)" in result.output
     report = tool_result(client).content
     assert report.startswith("Tests: 15 passed, 4 failed")
     # The summary is shown even though the report is longer than the preview.
     assert "Tests: 15 passed, 4 failed" in result.output
+    assert " Stopped " in result.output
+    assert "The agent finished, but the last test run failed." in result.output
+    assert "Tests   4 failed" in result.output
 
 
 def test_test_cmd_option_is_used(repo, use_client):
@@ -279,7 +366,7 @@ def test_test_cmd_option_is_used(repo, use_client):
     use_client(client)
     result = invoke("check", "-C", repo, "--test-cmd", command)
 
-    assert result.exit_code == 0, result.output
+    assert result.exit_code == 1, result.output
     assert "pytest (default)" not in result.output
     report = tool_result(client).content
     assert report.startswith("Tests: 0 passed, 1 failed")
@@ -291,7 +378,7 @@ def test_invalid_config_exits_2(repo, use_client):
     models = use_client(FakeLLMClient([DONE]))
     with (repo / "pyproject.toml").open("a") as file:
         file.write('\n[tool.devloop]\ntest_timeout = "abc"\n')
-    result = invoke("go", "-C", repo)
+    result = invoke_no_plan("go", "-C", repo)
 
     assert result.exit_code == 2
     assert "pyproject.toml" in result.output
@@ -313,7 +400,7 @@ SHELL = use_tool(
 def test_commands_run_only_when_approved(repo, use_client, answer, ran):
     client = FakeLLMClient([SHELL, DONE])
     use_client(client)
-    result = invoke("make a marker", "-C", repo, input=answer)
+    result = invoke_no_plan("make a marker", "-C", repo, input=answer)
 
     assert result.exit_code == 0, result.output
     assert "Run command in ." in result.output
@@ -327,9 +414,657 @@ def test_commands_run_only_when_approved(repo, use_client, answer, ran):
 
 def test_yes_runs_commands_without_asking(repo, use_client):
     use_client(FakeLLMClient([SHELL, DONE]))
-    result = invoke("make a marker", "-C", repo, "--yes")
+    result = invoke_no_plan("make a marker", "-C", repo, "--yes")
 
     assert result.exit_code == 0, result.output
     assert "Run this command?" not in result.output
     assert "Exit code: 0" in result.output
     assert (repo / "marker.txt").exists()
+
+
+# --- Approval answers ---------------------------------------------------------
+
+
+def edit(old, new, path="README.md"):
+    return use_tool("edit_file", path=path, old_string=old, new_string=new)
+
+
+def test_always_asks_only_once(repo, use_client):
+    use_client(
+        FakeLLMClient([edit("# shopcart", "# one"), edit("# one", "# two"), DONE])
+    )
+    result = invoke_no_plan("go", "-C", repo, input="a\n")
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Apply this change?") == 1
+    assert "auto-approved (always)" in result.output
+    assert "Approved 1 · rejected 0 · auto 1" in result.output
+    assert (repo / "README.md").read_text().startswith("# two")
+
+
+def test_feedback_reaches_the_model(repo, use_client):
+    before = (repo / "README.md").read_text()
+    client = FakeLLMClient([EDIT, DONE])
+    use_client(client)
+    result = invoke_no_plan("go", "-C", repo, input="f\nuse a shorter title\n")
+
+    assert result.exit_code == 0, result.output
+    assert tool_result(client).is_error
+    assert 'said: "use a shorter title"' in tool_result(client).content
+    assert "Approved 0 · rejected 1 · auto 0" in result.output
+    assert (repo / "README.md").read_text() == before
+
+
+def test_counts_are_not_shown_if_nothing_was_asked(repo, use_client):
+    use_client(FakeLLMClient([LIST, DONE]))
+    assert "Approved" not in invoke("go", "-C", repo).output
+
+
+def test_no_terminal_exits_2_without_yes(repo, use_client, monkeypatch):
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
+    models = use_client(FakeLLMClient([EDIT, DONE]))
+    result = invoke_no_plan("go", "-C", repo)
+    assert result.exit_code == 2
+    assert "No terminal to ask for approval" in result.output
+    assert models == []
+
+    result = invoke_no_plan("go", "-C", repo, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "new[/red] title" in (repo / "README.md").read_text()
+
+
+def test_stdin_is_interactive(monkeypatch):
+    monkeypatch.undo()  # The fixture above replaces the function.
+    closed = io.StringIO()
+    closed.close()
+    for stdin in (None, closed, io.StringIO()):
+        monkeypatch.setattr(sys, "stdin", stdin)
+        assert cli.stdin_is_interactive() is False
+    terminal = io.StringIO()
+    terminal.isatty = lambda: True
+    monkeypatch.setattr(sys, "stdin", terminal)
+    assert cli.stdin_is_interactive() is True
+
+
+# --- Git ----------------------------------------------------------------------
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, encoding="utf-8"
+    ).stdout
+
+
+@pytest.fixture
+def git_repo(repo):
+    """The sample repo with everything committed."""
+    git(repo, "init")
+    for name, value in [
+        ("user.name", "Test"),
+        ("user.email", "test@example.com"),
+        ("commit.gpgsign", "false"),
+        ("core.autocrlf", "false"),
+    ]:
+        git(repo, "config", name, value)
+    (repo / ".gitignore").write_text("__pycache__/\n")
+    git(repo, "add", ".")
+    git(repo, "commit", "-m", "start")
+    return repo
+
+
+def undo_command(output):
+    line = next(line for line in output.splitlines() if line.startswith("Undo: "))
+    return line.removeprefix("Undo: ")
+
+
+def test_without_git_warns_and_runs(repo, use_client):
+    use_client(FakeLLMClient([EDIT, DONE]))
+    result = invoke_no_plan("go", "-C", repo, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "Not a git repository: changes cannot be undone with git." in result.output
+    assert "Changes" not in result.output
+
+
+@needs_git
+@pytest.mark.parametrize("option", [(), ("--yes",)])
+def test_dirty_repo_exits_2(git_repo, use_client, option):
+    (git_repo / "README.md").write_text("mine")
+    for number in range(12):
+        (git_repo / f"new{number:02}.txt").write_text("mine")
+    models = use_client(FakeLLMClient([DONE]))
+    result = invoke("go", "-C", git_repo, *option)
+
+    assert result.exit_code == 2
+    assert "README.md" in result.output
+    assert "new08.txt" in result.output
+    assert "new09.txt" not in result.output
+    assert "… and 3 more" in result.output
+    assert "--allow-dirty" in result.output
+    assert models == []
+
+
+@needs_git
+def test_allow_dirty_keeps_the_users_files_out_of_the_undo_command(
+    git_repo, use_client
+):
+    (git_repo / "pyproject.toml").write_text("# mine\n")
+    (git_repo / "mine.txt").write_text("mine")
+    use_client(
+        FakeLLMClient([EDIT, use_tool("create_file", path="a.py", content="1"), DONE])
+    )
+    result = invoke_no_plan("go", "-C", git_repo, "--allow-dirty", "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert "uncommitted changes before this run" in result.output
+    assert "changed  README.md" in result.output
+    assert "new      a.py" in result.output
+    assert "mine.txt" not in result.output
+    assert "pyproject.toml" not in result.output
+
+
+@needs_git
+def test_changes_are_listed_and_the_undo_command_works(git_repo, use_client):
+    # git would read the names in brackets as patterns that match i.py and j.py.
+    for name in ("i.py", "[i].py", "a file.py", "-x.py"):
+        (git_repo / name).write_text("old\n")
+    git(git_repo, "add", ".")
+    git(git_repo, "commit", "-m", "more")
+    use_client(
+        FakeLLMClient(
+            [
+                edit("old", "new", "[i].py"),
+                edit("old", "new", "a file.py"),
+                edit("old", "new", "-x.py"),
+                use_tool("create_file", path="deep/er/[j].py", content="1"),
+                DONE,
+            ]
+        )
+    )
+    result = invoke_no_plan("go", "-C", git_repo, "--yes")
+    assert result.exit_code == 0, result.output
+    assert "Changes" in result.output
+    assert "changed  a file.py" in result.output
+    assert "new      deep/er/[j].py" in result.output
+    assert "Review: git -C" in result.output
+
+    # Changes the user makes afterwards must survive the undo.
+    (git_repo / "i.py").write_text("mine\n")
+    (git_repo / "deep/er/j.py").write_text("mine\n")
+    subprocess.run(undo_command(result.output), shell=True, check=True)
+    assert git(git_repo, "status", "--short", "-uall").split("\n") == [
+        " M i.py",
+        "?? deep/er/j.py",
+        "",
+    ]
+
+
+@needs_git
+def test_commands_are_short_in_the_current_folder(git_repo, use_client, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    use_client(
+        FakeLLMClient([EDIT, use_tool("create_file", path="a.py", content="1"), DONE])
+    )
+    output = invoke_no_plan("go", "--yes").output
+    assert "Review: git diff\n" in output
+    assert "Undo: git restore README.md && git clean -f a.py\n" in output
+
+
+@needs_git
+def test_undo_includes_staged_changes(git_repo, use_client, monkeypatch):
+    monkeypatch.chdir(git_repo)
+    use_client(
+        FakeLLMClient(
+            [use_tool("run_shell", command="git mv README.md docs.md"), DONE]
+        )
+    )
+    output = invoke_no_plan("go", "--yes").output
+    assert "Review: git diff HEAD\n" in output
+    subprocess.run(undo_command(output), shell=True, check=True)
+    assert git(git_repo, "status", "--short") == ""
+
+
+@needs_git
+def test_long_lists_are_cut(git_repo, use_client):
+    calls = [
+        use_tool("create_file", path=f"new{n:02}.txt", content="1") for n in range(12)
+    ]
+    use_client(FakeLLMClient([*calls, DONE]))
+    output = invoke_no_plan("go", "-C", git_repo, "--yes").output
+    assert "… and 2 more" in output
+    assert "new09.txt …\n" in output
+    assert "new      new10.txt" not in output
+
+
+@needs_git
+def test_no_changes(git_repo, use_client):
+    use_client(FakeLLMClient([LIST, DONE]))
+    result = invoke("go", "-C", git_repo)
+    assert result.exit_code == 0, result.output
+    assert "No files were changed." in result.output
+    assert "Undo" not in result.output
+
+
+@needs_git
+def test_commits_made_during_the_run_are_reported(git_repo, use_client):
+    use_client(
+        FakeLLMClient(
+            [EDIT, use_tool("run_shell", command="git commit -am agent"), DONE]
+        )
+    )
+    output = invoke_no_plan("go", "-C", git_repo, "--yes").output
+    assert "Commits were made during this run" in output
+    assert "No files were changed." not in output
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "last, exit_code", [(LIST, 1), (LLMError("503: overloaded"), 2)]
+)
+def test_changes_are_shown_after_a_failed_run(git_repo, use_client, last, exit_code):
+    use_client(FakeLLMClient([EDIT, last]))
+    result = invoke_no_plan(
+        "go", "-C", git_repo, "--yes", "--max-steps", 2, "--no-wrap-up"
+    )
+    assert result.exit_code == exit_code
+    assert "changed  README.md" in result.output
+
+
+@needs_git
+@pytest.mark.parametrize(
+    "error, shown", [(RuntimeError("bug"), True), (KeyboardInterrupt(), False)]
+)
+def test_changes_after_a_crash_but_not_after_ctrl_c(git_repo, use_client, error, shown):
+    class Client:
+        replies = iter([EDIT])
+
+        def complete(self, request):
+            for reply in self.replies:
+                return reply
+            raise error
+
+    use_client(Client())
+    result = invoke_no_plan("go", "-C", git_repo, "--yes")
+    assert ("changed  README.md" in result.output) == shown
+    assert result.exit_code == (1 if shown else 130)
+
+
+@needs_git
+def test_dirty_check_comes_before_the_api_key(git_repo):
+    (git_repo / "README.md").write_text("mine")
+    result = invoke("go", "-C", git_repo)
+    assert result.exit_code == 2
+    assert "README.md" in result.output
+    assert "GEMINI_API_KEY" not in result.output
+
+
+# --- Planning -----------------------------------------------------------------
+
+PLAN = use_tool(
+    "update_plan", steps=[{"text": "Rename it", "status": "in_progress"}], note="Why"
+)
+
+
+def tool_names(client):
+    return {tool.name for tool in client.requests[0].tools}
+
+
+def test_plan_is_required_by_default(repo, use_client):
+    client = FakeLLMClient([EDIT, PLAN, EDIT, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, input="y\n")
+
+    assert result.exit_code == 0, result.output
+    assert "update_plan" in tool_names(client)
+    assert "call update_plan" in client.requests[0].system
+    assert "Make a short plan with update_plan" in tool_result(client).content
+    # The refused edit never reached the user.
+    assert result.output.count("Apply this change?") == 1
+    assert "▸ Rename it" in result.output
+    assert "re-planned" not in result.output
+    assert "new[/red] title" in (repo / "README.md").read_text()
+
+
+def test_no_plan_option(repo, use_client):
+    client = FakeLLMClient([EDIT, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--yes", "--no-plan")
+    assert result.exit_code == 0, result.output
+    assert tool_names(client) == {
+        *("read_file", "list_files", "search", "edit_file", "create_file"),
+        *("run_tests", "run_shell"),
+    }
+    assert "update_plan" not in client.requests[0].system
+    assert "new[/red] title" in (repo / "README.md").read_text()
+
+
+def test_system_prompt_describes_the_run(repo, use_client):
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    invoke("go", "-C", repo, "--test-cmd", "make check", "--max-steps", 7)
+    system = client.requests[0].system
+    assert "run_tests runs: make check" in system
+    assert "at most 7 model calls" in system
+    assert "The user approves every" in system
+
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    invoke("go", "-C", repo, "--yes")
+    assert "run_tests runs: pytest (default)" in client.requests[0].system
+    assert "The user approves every" not in client.requests[0].system
+
+
+def test_replans_are_shown(repo, use_client):
+    other = use_tool("update_plan", steps=[{"text": "Delete it", "status": "pending"}])
+    use_client(FakeLLMClient([PLAN, other, PLAN, PLAN, DONE]))
+    assert "\nre-planned 2×\n" in invoke("go", "-C", repo).output
+
+
+def test_path_filter_works_with_and_without_a_plan(repo, use_client):
+    run = use_tool("run_tests", path_filter="tests/test_pagination.py")
+    for options in ([], ["--no-plan"]):
+        client = FakeLLMClient([run, DONE])
+        use_client(client)
+        invoke("go", "-C", repo, *options)
+        assert tool_result(client).content.startswith("Tests: 3 passed, 1 failed")
+
+
+def test_failing_tests_after_an_edit_need_a_new_plan(repo, use_client):
+    client = FakeLLMClient([PLAN, EDIT, use_tool("run_tests"), SHELL, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, "--yes")
+    assert result.exit_code == 1, result.output
+    tests, shell = (client.requests[n].messages[-1].results[0] for n in (3, 4))
+    assert "Your changes did not make the tests pass." in tests.content
+    assert shell.content.startswith("Your last changes left tests failing")
+    assert not (repo / "marker.txt").exists()
+
+
+# --- Stop rules ---------------------------------------------------------------
+
+PAGINATION = "shopcart/pagination.py"
+RUN_TESTS = use_tool("run_tests")
+# Fixes for the four bugs planted in fixtures/sample_repo.
+FIXES = [
+    edit(
+        "return total_items // per_page",
+        "return -(-total_items // per_page)",
+        PAGINATION,
+    ),
+    edit(
+        "        self._lines[product.sku] = (product, quantity)\n",
+        "        _, existing = self._lines.get(product.sku, (product, 0))\n"
+        "        self._lines[product.sku] = (product, existing + quantity)\n",
+        "shopcart/cart.py",
+    ),
+    edit(
+        "            self._stock[sku] -= quantity\n",
+        "        for sku, quantity in items.items():\n"
+        "            self._stock[sku] -= quantity\n",
+        "shopcart/inventory.py",
+    ),
+    edit('.replace(",", ".")', '.replace(",", "")', "shopcart/money.py"),
+]
+# Edits to page_count that still round down, so the same tests fail.
+WRONG_FIXES = [
+    edit(
+        "return total_items // per_page",
+        "return int(total_items / per_page)",
+        PAGINATION,
+    ),
+    edit("int(total_items / per_page)", "round(total_items / per_page)", PAGINATION),
+    edit(
+        "return round(total_items / per_page)",
+        "return total_items // per_page",
+        PAGINATION,
+    ),
+]
+
+
+def test_run_that_makes_the_tests_pass_exits_0(repo, use_client):
+    client = FakeLLMClient([RUN_TESTS, PLAN, *FIXES, RUN_TESTS, DONE])
+    use_client(client)
+    result = invoke("fix the tests", "-C", repo, "--yes")
+
+    assert result.exit_code == 0, result.output
+    last_tests = client.requests[-1].messages[-1].results[0].content
+    assert last_tests.startswith("Tests: 19 passed, 0 failed")
+    assert "All tests pass. Stop now" in last_tests
+    assert " Done " in result.output
+    assert "Tests   19 passed" in result.output
+
+
+def test_run_that_goes_on_after_the_tests_pass_is_stopped_and_exits_0(
+    repo, use_client
+):
+    use_client(FakeLLMClient([PLAN, *FIXES, RUN_TESTS, LIST, SUMMARY]))
+    result = invoke("fix the tests", "-C", repo, "--yes")
+
+    assert result.exit_code == 0, result.output
+    assert " Done " in result.output
+    assert "All tests pass." in result.output
+    assert "─ Summary ─" in result.output
+
+
+def test_stuck_run_exits_1(repo, use_client):
+    use_client(
+        FakeLLMClient(
+            [
+                *(PLAN, WRONG_FIXES[0], RUN_TESTS),
+                *(PLAN, WRONG_FIXES[1], RUN_TESTS),
+                *(PLAN, WRONG_FIXES[2], RUN_TESTS),
+                SUMMARY,
+            ]
+        )
+    )
+    result = invoke("fix the tests", "-C", repo, "--yes")
+
+    assert result.exit_code == 1, result.output
+    assert " Stopped " in result.output
+    assert "The same tests failed the same way 3 times in a row" in result.output
+    assert "Tests   4 failed" in result.output
+    assert "page_count rounds down" in result.output
+    assert "re-planned 2×" in result.output
+
+
+def test_repeat_limit_option_also_works_without_a_plan(repo, use_client):
+    script = [WRONG_FIXES[0], RUN_TESTS, WRONG_FIXES[1], RUN_TESTS, SUMMARY]
+    use_client(FakeLLMClient(script))
+    result = invoke("fix it", "-C", repo, "--yes", "--no-plan", "--repeat-limit", 2)
+    assert result.exit_code == 1, result.output
+    assert "the same way 2 times in a row" in result.output
+
+
+# --- Repository map -----------------------------------------------------------
+
+
+def header_row(output, label):
+    return next(line for line in output.splitlines() if f" {label} " in line)
+
+
+def test_the_system_prompt_has_a_map_of_the_repo(repo, use_client):
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    system = client.requests[0].system
+    assert "\n## Repository map\n" in system
+    assert "\nRepository map: 13 files\n" in system
+    assert "\n    def page_count(total_items, per_page) -> int\n" in system
+    row = header_row(result.output, "Repo map")
+    assert re.search(r"Repo map +13 files · ~\d+ tokens ", row)
+    assert "level" not in row
+
+
+def test_verbose_shows_the_level_of_the_map(repo, use_client):
+    use_client(FakeLLMClient([DONE]))
+    output = invoke("go", "-C", repo, "-v").output
+    assert re.search(r"13 files · ~\d+ tokens · level 1 ", header_row(output, "Repo map"))
+
+
+@pytest.mark.parametrize("option", [["--no-repo-map"], ["--repo-map-tokens", 0]])
+def test_the_map_can_be_turned_off(repo, use_client, option):
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, *option)
+
+    assert result.exit_code == 0, result.output
+    assert "repository map" not in client.requests[0].system.lower()
+    assert re.search(r"Repo map +off ", header_row(result.output, "Repo map"))
+
+
+def test_the_map_is_made_for_the_task_within_its_budget(repo, use_client, monkeypatch):
+    calls = []
+    build = cli.build_repo_map
+
+    def spy(workspace, **options):
+        calls.append(options)
+        return build(workspace, **options)
+
+    monkeypatch.setattr(cli, "build_repo_map", spy)
+    client = FakeLLMClient([DONE])
+    use_client(client)
+    invoke("fix the page count", "-C", repo, "--repo-map-tokens", 100)
+
+    assert calls == [{"task": "fix the page count", "budget_tokens": 100}]
+    system = client.requests[0].system
+    repo_map = system.partition("```text\n")[2].partition("\n```")[0]
+    assert repo_map.startswith("Repository map: 13 files, symbols for ")
+    assert "\n    def page_count\n" in repo_map
+    assert estimate_tokens(repo_map) <= 100
+
+
+def test_a_broken_map_does_not_stop_the_run(repo, use_client, monkeypatch):
+    def broken(workspace, start_dir):
+        raise RuntimeError("disk\non fire")
+
+    monkeypatch.setattr(repomap, "iter_files", broken)
+    client = FakeLLMClient([LIST, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    assert "Repo map skipped: RuntimeError: disk on fire\n" in result.output
+    assert re.search(r"Repo map +off ", header_row(result.output, "Repo map"))
+    assert "repository map" not in client.requests[0].system.lower()
+    # list_files does not use the map, so it still works.
+    assert "shopcart/cart.py" in tool_result(client).content
+
+
+# --- Context trimming ---------------------------------------------------------
+
+
+def long_history(steps=8, chars=4_000):
+    """A history of about steps * chars / 4 tokens."""
+    messages = [UserMessage(content="go")]
+    for n in range(1, steps + 1):
+        tool_call = ToolCall(id=f"r{n}", name="read_file", input={"path": f"f{n}.py"})
+        lines = (f"f{n} line {i:04d} " + "x" * 30 for i in range(chars // 47))
+        content = "\n".join(lines)
+        messages += [
+            AssistantMessage(tool_calls=(tool_call,)),
+            ToolResultsMessage(results=(ToolResult(call_id=f"r{n}", content=content),)),
+        ]
+    return tuple(messages)
+
+
+def agent_options(monkeypatch, use_client, *args):
+    calls = []
+
+    def run_agent(client, task, **options):
+        calls.append(options)
+        return AgentResult("completed", (), 0, Usage())
+
+    monkeypatch.setattr(cli, "run_agent", run_agent)
+    use_client(FakeLLMClient([]))
+    result = invoke("go", *args)
+    assert result.exit_code == 0, result.output
+    [options] = calls
+    return options
+
+
+def test_trimming_options_are_passed_to_the_agent(repo, use_client, monkeypatch):
+    history = long_history()
+    prepare = agent_options(monkeypatch, use_client, "-C", repo)["prepare_messages"]
+    # About 8,000 tokens is under the default high mark of 60,000.
+    assert prepare(history, "") is history
+
+    options = ("--context-high", 5_000, "--context-low", 3_000)
+    prepare = agent_options(monkeypatch, use_client, "-C", repo, *options)[
+        "prepare_messages"
+    ]
+    sent = prepare(history, "")
+    assert sent is not history
+    expected = ContextTrimmer(high_tokens=5_000, low_tokens=3_000)(history, "")
+    assert sent == expected
+
+
+def test_no_trim_passes_the_history_unchanged(repo, use_client, monkeypatch):
+    history = long_history(steps=40)
+    options = ("-C", repo, "--no-trim", "--context-high", 5_000, "--context-low", 3_000)
+    prepare = agent_options(monkeypatch, use_client, *options)["prepare_messages"]
+    assert prepare(history, "") is history
+    assert prepare((*history, UserMessage(content="STOP.")), "")[-1].content == "STOP."
+
+
+def test_the_prompt_mentions_trimming_only_when_it_is_on(repo, use_client):
+    for options, mentioned in [((), True), (("--no-trim",), False)]:
+        client = FakeLLMClient([DONE])
+        use_client(client)
+        invoke("go", "-C", repo, *options)
+        assert ("Old tool outputs may be shortened" in client.requests[0].system) is (
+            mentioned
+        )
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ("--context-low", "60000"),
+        ("--context-high", "20000"),
+        ("--context-high", "5000", "--context-low", "5000"),
+        ("--context-low", "70000", "--no-trim"),
+    ],
+)
+def test_context_low_must_be_less_than_context_high(repo, use_client, args):
+    models = use_client(FakeLLMClient([DONE]))
+    result = invoke("go", "-C", repo, *args)
+    assert result.exit_code == 2
+    assert "Invalid value for '--context-low'" in result.output
+    assert "must be less than --context-high" in result.output
+    assert models == []
+
+
+def test_trims_are_reported(repo, use_client):
+    lines = [f"line {n:03d}: " + "some text " * 7 for n in range(100)]
+    (repo / "big.txt").write_text("\n".join(lines) + "\n")
+    read_big = use_tool("read_file", path="big.txt")
+    options = ("-C", repo, "--context-high", 5_000, "--context-low", 3_000)
+
+    client = FakeLLMClient([read_big] * 6 + [DONE])
+    use_client(client)
+    result = invoke("read it", *options, "--verbose")
+    assert result.exit_code == 0, result.output
+    # Each read is about 2,300 tokens, and the last three steps are kept, so
+    # one old read is trimmed in each of the last batches.
+    batch = r"Context trimmed: 1 old output, ~[\d,]+ tokens saved\n"
+    batches = re.findall(batch, result.output)
+    assert len(batches) >= 2
+    assert " Done " in result.output
+    panel_row = rf"Context +trimmed {len(batches)} outputs \(~\dk tokens saved\)"
+    assert re.search(panel_row, result.output)
+    sent = client.requests[-1].messages[2].results[0].content
+    assert "[Trimmed to save space: 98 more lines" in sent
+
+    use_client(FakeLLMClient([read_big] * 6 + [DONE]))
+    result = invoke("read it", *options)
+    assert "Context trimmed" not in result.output
+    assert re.search(rf"Context +trimmed {len(batches)} outputs", result.output)
+
+    # Nothing is said when nothing was trimmed.
+    use_client(FakeLLMClient([read_big, DONE]))
+    result = invoke("read it", *options, "--verbose")
+    assert result.exit_code == 0, result.output
+    assert "Context" not in result.output

@@ -27,7 +27,19 @@ from devloop.contracts import (
     UserMessage,
 )
 
+# The summary asked for when a run is stopped early is short.
+WRAP_UP_MAX_TOKENS = 1_500
+
+_WRAP_UP = (
+    "Do not call any tools. Reply now with a short summary using exactly these "
+    "headings: **Problem**, **Changes** (files and one line each), **Tests** (the "
+    "last result), **What's left** (or 'Nothing')."
+)
+
 InputT = TypeVar("InputT", bound=BaseModel)
+
+# Given the history and the system prompt, returns the messages to send.
+PrepareMessages = Callable[[tuple[Message, ...], str], tuple[Message, ...]]
 
 
 class ToolError(Exception):
@@ -58,11 +70,21 @@ class Tool(Generic[InputT]):
 
 
 @dataclass(frozen=True)
+class StopDecision:
+    """A reason to stop a run before the next model call."""
+
+    status: RunStatus
+    reason: str
+
+
+@dataclass(frozen=True)
 class AgentResult:
     """How a run ended. messages is the full history, including the last reply.
 
-    steps counts model calls, including one that failed. error is set only for
-    "llm_error".
+    steps counts model calls, including one that failed, but not the wrap-up
+    call. error is set only for "llm_error". reason says why a run was stopped.
+    summary is the model's final summary: its last reply, or its answer to the
+    wrap-up call.
     """
 
     status: RunStatus
@@ -70,6 +92,8 @@ class AgentResult:
     steps: int
     usage: Usage
     error: str = ""
+    reason: str = ""
+    summary: str = ""
 
 
 def run_agent(
@@ -81,14 +105,32 @@ def run_agent(
     max_steps: int = 20,
     max_tokens: int = 16_000,
     on_event: Callable[[Event], None] = lambda event: None,
+    should_stop: Callable[[int, Usage], StopDecision | None] = lambda step, usage: None,
+    wrap_up: bool = True,
+    max_tokens_total: int | None = None,
+    prepare_messages: PrepareMessages = lambda messages, system: messages,
 ) -> AgentResult:
-    """Work on the task until the model stops or max_steps model calls are made.
+    """Work on the task until the model stops, or the run is stopped.
 
-    Tool calls from the final allowed step are still run, so the history never
-    ends with unanswered calls when the step limit is reached.
+    Before each model call, the run is stopped if max_tokens_total tokens have
+    been used, or if should_stop, given the number of the step about to start
+    and the usage so far, returns a decision. It is stopped as well after
+    max_steps model calls. Tool calls from the last step are still run, so the
+    history never ends with unanswered calls.
+
+    When a run is stopped and wrap_up is true, the model is asked for a summary
+    in one more call, without tools. That call is not a step, tool calls in its
+    reply are never run, and if it fails the run ends without a summary.
+
+    Every request, the wrap-up call's too, sends prepare_messages(history,
+    system) instead of the history itself, for example to shorten old tool
+    outputs. The history and AgentResult.messages stay complete. An exception
+    from prepare_messages is a bug, so it aborts the run.
     """
     if max_steps < 1:
         raise ValueError("max_steps must be at least 1")
+    if max_tokens_total is not None and max_tokens_total < 1:
+        raise ValueError("max_tokens_total must be at least 1")
     tools = tuple(tools)
     tools_by_name = {tool.name: tool for tool in tools}
     if len(tools_by_name) != len(tools):
@@ -98,33 +140,77 @@ def run_agent(
     messages: list[Message] = [UserMessage(content=task)]
     usage = Usage()
 
-    def finish(status: RunStatus, steps: int, error: str = "") -> AgentResult:
-        on_event(RunFinished(status=status, steps=steps, usage=usage, error=error))
-        return AgentResult(status, tuple(messages), steps, usage, error)
+    def finish(
+        status: RunStatus,
+        steps: int,
+        *,
+        error: str = "",
+        reason: str = "",
+        summary: str = "",
+    ) -> AgentResult:
+        on_event(
+            RunFinished(
+                status=status,
+                steps=steps,
+                usage=usage,
+                error=error,
+                reason=reason,
+                summary=summary,
+            )
+        )
+        return AgentResult(
+            status, tuple(messages), steps, usage, error, reason, summary
+        )
+
+    def stop(decision: StopDecision, steps: int) -> AgentResult:
+        nonlocal usage
+        summary = ""
+        if wrap_up:
+            # Stops only happen between steps, after the tool results of the
+            # last one, so this message cannot leave tool calls unanswered.
+            prompt = UserMessage(
+                content=" ".join(filter(None, ["STOP.", decision.reason, _WRAP_UP]))
+            )
+            request = LLMRequest(
+                system=system,
+                messages=prepare_messages((*messages, prompt), system),
+                max_tokens=WRAP_UP_MAX_TOKENS,
+            )
+            try:
+                response = client.complete(request)
+            except LLMError:
+                pass  # The run still ends, only without a summary.
+            else:
+                messages.extend((prompt, response.message))
+                usage = _add(usage, response.usage)
+                on_event(ModelReplied(step=steps + 1, response=response))
+                summary = response.message.content
+        return finish(decision.status, steps, reason=decision.reason, summary=summary)
 
     on_event(RunStarted(task=task))
     for step in range(1, max_steps + 1):
+        decision = _over_budget(usage, max_tokens_total) or should_stop(step, usage)
+        if decision is not None:
+            return stop(decision, step - 1)
         on_event(StepStarted(step=step))
         request = LLMRequest(
             system=system,
-            messages=tuple(messages),
+            messages=prepare_messages(tuple(messages), system),
             tools=specs,
             max_tokens=max_tokens,
         )
         try:
             response = client.complete(request)
         except LLMError as exc:
-            return finish("llm_error", step, str(exc) or type(exc).__name__)
+            return finish("llm_error", step, error=str(exc) or type(exc).__name__)
 
         messages.append(response.message)
-        usage = Usage(
-            input_tokens=usage.input_tokens + response.usage.input_tokens,
-            output_tokens=usage.output_tokens + response.usage.output_tokens,
-        )
+        usage = _add(usage, response.usage)
         on_event(ModelReplied(step=step, response=response))
 
         if response.stop_reason == "end_turn":
-            return finish("completed", step)
+            # The last reply is the summary, so no wrap-up call is needed.
+            return finish("completed", step, summary=response.message.content)
         if response.stop_reason != "tool_use":
             # Tool calls in a truncated or refused reply may be incomplete.
             return finish(response.stop_reason, step)
@@ -137,7 +223,24 @@ def run_agent(
             on_event(ToolFinished(step=step, result=result))
         messages.append(ToolResultsMessage(results=tuple(results)))
 
-    return finish("step_limit", max_steps)
+    limit = StopDecision("step_limit", f"Reached the limit of {max_steps} steps.")
+    return stop(limit, max_steps)
+
+
+def _over_budget(usage: Usage, budget: int | None) -> StopDecision | None:
+    used = usage.input_tokens + usage.output_tokens
+    if budget is None or used < budget:
+        return None
+    return StopDecision(
+        "token_budget", f"Used {used:,} tokens; the budget is {budget:,}."
+    )
+
+
+def _add(usage: Usage, more: Usage) -> Usage:
+    return Usage(
+        input_tokens=usage.input_tokens + more.input_tokens,
+        output_tokens=usage.output_tokens + more.output_tokens,
+    )
 
 
 def _dispatch(tools_by_name: dict[str, Tool], call: ToolCall) -> ToolResult:

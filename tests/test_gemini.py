@@ -9,6 +9,7 @@ from google.genai import errors, types
 from pydantic import BaseModel
 
 from devloop.agent import Tool, run_agent
+from devloop.context import ContextTrimmer
 from devloop.contracts import (
     AssistantMessage,
     LLMClient,
@@ -192,6 +193,41 @@ def test_original_content_is_replayed_unchanged_after_a_json_round_trip():
     assert replayed.parts[2].thought_signature == SIGNATURE
 
 
+def test_consecutive_user_turns_are_sent_as_one():
+    """A run that is stopped adds a message right after the tool results."""
+    call = ToolCall(id="x1", name="read", input={"path": "a"})
+    stop = UserMessage(content="STOP. Reply with a summary.")
+    client, fake, _ = make_client(response(text("done")), response(text("done")))
+    client.complete(
+        LLMRequest(
+            messages=(
+                USER,
+                AssistantMessage(tool_calls=(call,)),
+                results(ToolResult(call_id="x1", content="1")),
+                stop,
+            )
+        )
+    )
+    client.complete(LLMRequest(messages=(USER, stop)))
+
+    first, second = (c.contents for c in fake.calls)
+    assert [content.role for content in first] == ["user", "model", "user"]
+    assert first[2] == types.Content(
+        role="user",
+        parts=[
+            types.Part.from_function_response(
+                name="read", id="x1", response={"result": "1"}
+            ),
+            text("STOP. Reply with a summary."),
+        ],
+    )
+    assert second == [
+        types.Content(
+            role="user", parts=[text("hi"), text("STOP. Reply with a summary.")]
+        )
+    ]
+
+
 def test_assistant_message_without_provider_data_is_rebuilt():
     call = ToolCall(id="x1", name="read", input={"path": "a"})
     client, fake, _ = make_client(response(text("done")))
@@ -208,6 +244,43 @@ def test_assistant_message_without_provider_data_is_rebuilt():
         role="model",
         parts=[text("Reading."), function_call("read", {"path": "a"}, "x1")],
     )
+
+
+def test_trimming_keeps_the_original_content_and_thought_signature():
+    first = response(
+        text("let me think", thought=True),
+        text("Reading."),
+        function_call("read", {"path": "a"}, "x1", SIGNATURE),
+    )
+    original = first.candidates[0].content.model_copy(deep=True)
+    client, fake, _ = make_client(first, *(response(text("done")) for _ in range(2)))
+    reply = client.complete(REQUEST).message
+
+    big = "\n".join(f"line {n}" for n in range(300))
+    later = ToolCall(id="x2", name="read", input={"path": "b"})
+    history = (
+        USER,
+        reply,
+        results(ToolResult(call_id="x1", content=big)),
+        AssistantMessage(content="Now b.", tool_calls=(later,)),
+        results(ToolResult(call_id="x2", content="short")),
+    )
+    trimmer = ContextTrimmer(high_tokens=200, low_tokens=100, keep_recent_steps=1)
+    view = trimmer(history, "")
+    assert view[1] is reply
+    client.complete(LLMRequest(messages=history))
+    client.complete(LLMRequest(messages=view))
+
+    full, trimmed = (call.contents for call in fake.calls[1:])
+    assert trimmed[1] == full[1] == original
+    assert trimmed[1].parts[2].thought_signature == SIGNATURE
+    assert trimmed[3:] == full[3:]
+    [answer] = trimmed[2].parts
+    assert answer.function_response.id == "x1"
+    assert answer.function_response.name == "read"
+    stub = answer.function_response.response["result"]
+    assert stub.startswith("line 0\nline 1\nline 2\n[Trimmed to save space: 297 more")
+    assert full[2].parts[0].function_response.response["result"] == big
 
 
 # --- Responses ----------------------------------------------------------------

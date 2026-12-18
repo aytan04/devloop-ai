@@ -8,7 +8,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -95,6 +95,7 @@ def run_command(
     shell: bool,
     max_output_bytes: int = 2_000_000,
     env: Mapping[str, str] | None = None,
+    raw: bool = False,
 ) -> ProcessResult:
     """Run a command and wait for it to finish, or stop it at the timeout.
 
@@ -102,6 +103,9 @@ def run_command(
     /bin/sh, or cmd.exe on Windows. The command gets no input and an
     environment without secrets, plus env. At the timeout, the command and the
     processes it started are stopped. Raises ProcessError if it cannot start.
+
+    raw is for output that a program parses: it holds stdout alone, without the
+    cleaning that makes output easier to read but can remove parts of it.
     """
     if shell != isinstance(args, str):
         raise ValueError("use a command line with shell=True, else a list of arguments")
@@ -118,7 +122,7 @@ def run_command(
             args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.DEVNULL if raw else subprocess.STDOUT,
             cwd=cwd,
             env=_environment(env),
             shell=shell,
@@ -154,7 +158,7 @@ def run_command(
     head, tail, dropped = output.snapshot()
     return ProcessResult(
         exit_code=None if timed_out else proc.returncode,
-        output=_decode(head, tail, dropped),
+        output=_decode(head, tail, dropped, str if raw else _clean),
         timed_out=timed_out,
         duration_seconds=duration,
         output_truncated_bytes=dropped,
@@ -280,14 +284,16 @@ def _read(stream: IO[bytes], output: _Output) -> None:
             stream.close()
 
 
-def _decode(head: bytes, tail: bytes, dropped: int) -> str:
+def _decode(
+    head: bytes, tail: bytes, dropped: int, clean: Callable[[str], str]
+) -> str:
     if not dropped:
-        return _clean((head + tail).decode("utf-8", "replace"))
+        return clean((head + tail).decode("utf-8", "replace"))
     # Leave out the halves of a character that the cut split in two.
     first = codecs.getincrementaldecoder("utf-8")("replace").decode(head)
     last = tail.lstrip(_CONTINUATION_BYTES).decode("utf-8", "replace")
     marker = f"\n… {dropped:,} bytes of output cut …\n"
-    return _clean(first) + marker + _clean(last)
+    return clean(first) + marker + clean(last)
 
 
 def _clean(text: str) -> str:

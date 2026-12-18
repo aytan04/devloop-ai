@@ -1,11 +1,13 @@
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
-from devloop.agent import Tool, ToolError, run_agent
+from devloop.agent import StopDecision, Tool, ToolError, run_agent
+from devloop.context import ContextTrimmer
 from devloop.contracts import (
     AssistantMessage,
     Event,
     LLMError,
+    LLMRequest,
     LLMResponse,
     ModelReplied,
     RunFinished,
@@ -154,7 +156,7 @@ def test_unexpected_tool_exception_aborts_the_run():
 
 def test_step_limit_stops_after_running_the_last_tool_calls():
     client = FakeLLMClient([reply(call(str(i), path="a.py")) for i in range(5)])
-    result = run_agent(client, "go", tools=[READ], max_steps=2)
+    result = run_agent(client, "go", tools=[READ], max_steps=2, wrap_up=False)
 
     assert result.status == "step_limit"
     assert result.steps == 2
@@ -162,6 +164,7 @@ def test_step_limit_stops_after_running_the_last_tool_calls():
     assert result.messages[-1] == ToolResultsMessage(
         results=(ToolResult(call_id="1", content="A = 1"),)
     )
+    assert (result.reason, result.summary) == ("Reached the limit of 2 steps.", "")
 
 
 def test_finishing_on_the_last_allowed_step_is_completed():
@@ -216,7 +219,7 @@ def test_events_are_emitted_in_order_with_total_usage():
         ToolFinished(step=1, result=ToolResult(call_id="2", content="B = 2")),
         StepStarted(step=2),
         ModelReplied(step=2, response=last),
-        RunFinished(status="completed", steps=2, usage=total),
+        RunFinished(status="completed", steps=2, usage=total, summary="done"),
     ]
     adapter = TypeAdapter(Event)
     assert [adapter.validate_json(e.model_dump_json()) for e in events] == events
@@ -227,3 +230,310 @@ def test_invalid_configuration_is_rejected():
         run_agent(FakeLLMClient([]), "go", max_steps=0)
     with pytest.raises(ValueError, match="unique"):
         run_agent(FakeLLMClient([]), "go", tools=[READ, READ])
+    with pytest.raises(ValueError, match="max_tokens_total"):
+        run_agent(FakeLLMClient([]), "go", max_tokens_total=0)
+
+
+# --- Stopping early -----------------------------------------------------------
+
+SUMMARY = reply(text="**Problem** x\n**Changes** a.py\n**Tests** 1 failed")
+
+
+def wrap_up_prompt(reason):
+    return UserMessage(
+        content=f"STOP. {reason} Do not call any tools. Reply now with a short "
+        "summary using exactly these headings: **Problem**, **Changes** (files and "
+        "one line each), **Tests** (the last result), **What's left** (or "
+        "'Nothing')."
+    )
+
+
+def stop_at(stop_step, status="stuck", reason="Going in circles."):
+    """Return a should_stop that stops before stop_step, and the calls it got."""
+    calls = []
+
+    def should_stop(step, usage):
+        calls.append((step, usage))
+        return StopDecision(status, reason) if step == stop_step else None
+
+    return should_stop, calls
+
+
+def test_completed_run_makes_no_wrap_up_call_and_its_reply_is_the_summary():
+    client = FakeLLMClient([reply(call("1", path="a.py")), DONE])
+    result = run_agent(client, "go", tools=[READ])
+    assert (result.status, result.reason, result.summary) == ("completed", "", "done")
+    assert len(client.requests) == 2
+
+
+def test_token_budget_stops_before_the_next_call_and_asks_for_a_summary():
+    used = Usage(input_tokens=5_000, output_tokens=1_000)
+    summary = reply(text="Summary.", usage=Usage(input_tokens=700, output_tokens=50))
+    client = FakeLLMClient(
+        [
+            reply(call("1", path="a.py"), usage=used),
+            reply(call("2", path="b.py"), usage=used),
+            summary,
+        ]
+    )
+    result = run_agent(
+        client, "go", tools=[READ], system="be brief", max_tokens_total=10_000
+    )
+
+    reason = "Used 12,000 tokens; the budget is 10,000."
+    assert (result.status, result.steps, result.reason) == ("token_budget", 2, reason)
+    assert result.summary == "Summary."
+    assert result.usage == Usage(input_tokens=10_700, output_tokens=2_050)
+    assert len(client.requests) == 3
+    wrap_up = client.requests[-1]
+    assert wrap_up.tools == ()
+    assert wrap_up.max_tokens == 1_500
+    assert wrap_up.system == "be brief"
+    assert wrap_up.messages[-1] == wrap_up_prompt(reason)
+    assert wrap_up.messages[-2] == ToolResultsMessage(
+        results=(ToolResult(call_id="2", content="B = 2"),)
+    )
+
+
+def test_token_budget_counts_input_and_output_and_stops_when_it_is_reached():
+    used = Usage(input_tokens=60, output_tokens=40)
+    client = FakeLLMClient([reply(call("1", path="a.py"), usage=used), SUMMARY])
+    result = run_agent(client, "go", tools=[READ], max_tokens_total=100)
+    assert (result.status, result.steps) == ("token_budget", 1)
+
+
+def test_step_limit_asks_for_a_summary_in_a_call_that_is_not_a_step():
+    events = []
+    client = FakeLLMClient(
+        [reply(call("1", path="a.py")), reply(call("2", path="b.py")), SUMMARY]
+    )
+    result = run_agent(client, "go", tools=[READ], max_steps=2, on_event=events.append)
+
+    reason = "Reached the limit of 2 steps."
+    assert (result.status, result.steps, result.reason) == ("step_limit", 2, reason)
+    assert result.summary == SUMMARY.message.content
+    assert result.messages[-2:] == (wrap_up_prompt(reason), SUMMARY.message)
+    assert [e.step for e in events if isinstance(e, StepStarted)] == [1, 2]
+    assert events[-2:] == [
+        ModelReplied(step=3, response=SUMMARY),
+        RunFinished(
+            status="step_limit",
+            steps=2,
+            usage=Usage(),
+            reason=reason,
+            summary=SUMMARY.message.content,
+        ),
+    ]
+
+
+def test_without_wrap_up_no_summary_is_asked_for():
+    client = FakeLLMClient([reply(call("1", path="a.py"))])
+    result = run_agent(client, "go", tools=[READ], max_steps=1, wrap_up=False)
+    assert (result.status, result.summary) == ("step_limit", "")
+    assert len(client.requests) == 1
+
+
+def test_should_stop_ends_the_run_before_the_step_it_stops():
+    should_stop, calls = stop_at(3)
+    used = Usage(input_tokens=10, output_tokens=1)
+    client = FakeLLMClient(
+        [
+            reply(call("1", path="a.py"), usage=used),
+            reply(call("2", path="b.py"), usage=used),
+            SUMMARY,
+        ]
+    )
+    events = []
+    result = run_agent(
+        client, "go", tools=[READ], should_stop=should_stop, on_event=events.append
+    )
+
+    assert (result.status, result.steps) == ("stuck", 2)
+    assert result.reason == "Going in circles."
+    twice = Usage(input_tokens=20, output_tokens=2)
+    assert calls == [(1, Usage()), (2, used), (3, twice)]
+    assert client.requests[-1].messages[-1] == wrap_up_prompt("Going in circles.")
+    assert not any(isinstance(e, StepStarted) and e.step == 3 for e in events)
+    assert events[-1].reason == "Going in circles."
+
+
+def test_stop_after_parallel_calls_answers_them_all_first():
+    should_stop, _ = stop_at(2)
+    client = FakeLLMClient(
+        [reply(call("1", path="a.py"), call("2", path="nope")), SUMMARY]
+    )
+    run_agent(client, "go", tools=[READ], should_stop=should_stop)
+
+    wrap_up = client.requests[-1]
+    assert [r.call_id for r in wrap_up.messages[-2].results] == ["1", "2"]
+    # LLMRequest checks the history; it must hold after a round trip too.
+    assert LLMRequest.model_validate_json(wrap_up.model_dump_json()) == wrap_up
+
+
+def test_stop_before_the_first_call_still_asks_for_a_summary():
+    should_stop, _ = stop_at(1)
+    client = FakeLLMClient([SUMMARY])
+    result = run_agent(client, "go", should_stop=should_stop)
+    assert (result.status, result.steps) == ("stuck", 0)
+    assert result.summary == SUMMARY.message.content
+    assert client.requests[0].messages == (
+        UserMessage(content="go"),
+        wrap_up_prompt("Going in circles."),
+    )
+
+
+def test_failed_wrap_up_ends_the_run_without_a_summary():
+    events = []
+    client = FakeLLMClient([reply(call("1", path="a.py")), LLMError("overloaded")])
+    result = run_agent(client, "go", tools=[READ], max_steps=1, on_event=events.append)
+
+    assert (result.status, result.summary, result.error) == ("step_limit", "", "")
+    assert len(client.requests) == 2
+    # The request that got no answer is not kept.
+    assert result.messages[-1] == ToolResultsMessage(
+        results=(ToolResult(call_id="1", content="A = 1"),)
+    )
+    assert [type(e) for e in events[-2:]] == [ToolFinished, RunFinished]
+
+
+def test_tool_calls_in_the_wrap_up_reply_are_never_run():
+    ran = []
+    tool = Tool("read", "", ReadInput, lambda i: ran.append(i.path) or "")
+    sneaky = reply(call("2", path="b.py"), text="Summary, and one more read.")
+    events = []
+    client = FakeLLMClient([reply(call("1", path="a.py")), sneaky])
+    result = run_agent(
+        client, "go", tools=[tool], max_steps=1, on_event=events.append
+    )
+
+    assert ran == ["a.py"]
+    assert result.status == "step_limit"
+    assert result.summary == "Summary, and one more read."
+    assert [e.call.id for e in events if isinstance(e, ToolStarted)] == ["1"]
+    assert result.messages[-1] == sneaky.message
+
+
+# --- Preparing the messages sent ------------------------------------------------
+
+STUB = "[Trimmed to save space:"
+
+
+def dump(tool_input: ReadInput) -> str:
+    return "\n".join(f"{tool_input.path} line {n}" for n in range(100))
+
+
+DUMP = Tool("dump", "Show a big file.", ReadInput, dump)
+
+
+def dumps(count):
+    return [reply(call(f"d{n}", "dump", path=f"f{n}.py")) for n in range(1, count + 1)]
+
+
+def sent_results(request):
+    return {
+        result.call_id: result.content
+        for message in request.messages
+        if isinstance(message, ToolResultsMessage)
+        for result in message.results
+    }
+
+
+def test_later_requests_are_trimmed_but_the_history_is_complete():
+    client = FakeLLMClient([*dumps(5), DONE])
+    trimmer = ContextTrimmer(high_tokens=1_000, low_tokens=600, keep_recent_steps=1)
+    result = run_agent(client, "go", tools=[DUMP], prepare_messages=trimmer)
+
+    assert result.status == "completed"
+    assert trimmer.trimmed_count > 0
+    first, *_, last = client.requests
+    assert STUB not in str(first.messages)
+    assert sent_results(last)["d1"].startswith("f1.py line 0\nf1.py line 1\n")
+    assert STUB in sent_results(last)["d1"]
+    assert sent_results(last)["d5"] == dump(ReadInput(path="f5.py"))
+    # The history keeps every output in full.
+    history = sent_results(LLMRequest(messages=result.messages[:-1]))
+    assert history == {f"d{n}": dump(ReadInput(path=f"f{n}.py")) for n in range(1, 6)}
+    # Replies are sent back as they came.
+    assert [m for m in last.messages if isinstance(m, AssistantMessage)] == [
+        r.message for r in dumps(5)
+    ]
+
+
+def test_the_wrap_up_request_is_prepared_too():
+    seen = []
+    trimmer = ContextTrimmer(high_tokens=1_000, low_tokens=600, keep_recent_steps=1)
+
+    def prepare(messages, system):
+        seen.append(messages)
+        return trimmer(messages, system)
+
+    client = FakeLLMClient([*dumps(4), SUMMARY])
+    result = run_agent(
+        client, "go", tools=[DUMP], system="be brief", max_steps=4,
+        prepare_messages=prepare,
+    )
+
+    assert result.status == "step_limit"
+    assert len(seen) == len(client.requests) == 5
+    wrap_up = client.requests[-1]
+    assert seen[-1][-1] == wrap_up.messages[-1] == wrap_up_prompt(
+        "Reached the limit of 4 steps."
+    )
+    assert STUB in sent_results(wrap_up)["d1"]
+    assert result.messages[-2:] == (wrap_up.messages[-1], SUMMARY.message)
+    assert STUB not in str(result.messages)
+
+
+def test_parallel_calls_and_a_wrap_up_stay_valid_when_trimmed():
+    """Every request is checked by LLMRequest when the loop builds it."""
+    script = [
+        reply(*(call(f"{n}-{k}", "dump", path=f"f{n}{k}.py") for k in "abc"))
+        for n in range(1, 7)
+    ]
+    client = FakeLLMClient([*script, SUMMARY])
+    trimmer = ContextTrimmer(high_tokens=1_500, low_tokens=800, keep_recent_steps=1)
+    result = run_agent(
+        client, "go", tools=[DUMP], max_steps=6, prepare_messages=trimmer
+    )
+
+    assert result.status == "step_limit"
+    assert trimmer.trim_events > 1
+    for request in client.requests:
+        for message in request.messages:
+            if isinstance(message, ToolResultsMessage):
+                ids = [result.call_id for result in message.results]
+                assert ids == sorted(ids)
+
+
+def test_a_trimmer_that_changes_nothing_sends_the_same_requests():
+    def requests(**options):
+        client = FakeLLMClient([*dumps(3), SUMMARY])
+        run_agent(client, "go", tools=[DUMP], system="s", max_steps=3, **options)
+        return client.requests
+
+    assert requests() == requests(prepare_messages=lambda messages, system: messages)
+
+
+def test_an_error_in_prepare_messages_aborts_the_run():
+    def broken(messages, system):
+        raise RuntimeError("bug")
+
+    with pytest.raises(RuntimeError, match="bug"):
+        run_agent(FakeLLMClient([DONE]), "go", prepare_messages=broken)
+
+    calls = []
+
+    def broken_at_wrap_up(messages, system):
+        calls.append(messages)
+        if len(calls) == 2:
+            raise RuntimeError("bug")
+        return messages
+
+    with pytest.raises(RuntimeError, match="bug"):
+        run_agent(
+            FakeLLMClient([reply(call("1", path="a.py"))]),
+            "go",
+            tools=[READ],
+            max_steps=1,
+            prepare_messages=broken_at_wrap_up,
+        )
