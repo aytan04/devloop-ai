@@ -166,13 +166,17 @@ def run_command(
 
 
 def _environment(extra: Mapping[str, str] | None) -> dict[str, str]:
-    env = {name: value for name, value in os.environ.items() if not _is_secret(name)}
+    env = {name: value for name, value in os.environ.items() if not is_secret(name)}
     env.update(_FORCED)
     env.update(extra or {})
     return env
 
 
-def _is_secret(name: str) -> bool:
+def is_secret(name: str) -> bool:
+    """Return whether the environment variable name may hold a secret.
+
+    Commands never see such variables, and transcripts hide their values.
+    """
     upper = name.upper()
     if upper in _KEPT_NAMES:
         return False
