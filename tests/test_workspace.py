@@ -1,3 +1,4 @@
+import sys
 from pathlib import Path
 
 import pytest
@@ -70,6 +71,8 @@ def test_unusable_root_is_a_programmer_error(repo, name):
         (".gitignore", ".gitignore"),
         (".github/workflows/ci.yml", ".github/workflows/ci.yml"),
         ("notes..txt", "notes..txt"),
+        (".agentic/x", ".agentic/x"),
+        ("src/.agent/x", "src/.agent/x"),
     ],
 )
 def test_allowed_paths_resolve_and_round_trip(workspace, path, expected):
@@ -118,6 +121,11 @@ def test_symlinks_inside_the_repo_are_followed(repo, workspace):
         (".GIT/HEAD", "off limits"),
         (".\\.git\\config", "off limits"),
         ("vendor/lib/.Git/config", "off limits"),
+        (".agent", "inside .agent, devloop's own folder, which is off limits"),
+        (".agent/runs/x.jsonl", "inside .agent"),
+        (".AGENT/x", "inside .agent"),
+        ("./.agent/", "inside .agent"),
+        (".\\.Agent\\runs", "inside .agent"),
     ],
 )
 def test_blocked_paths(workspace, path, reason):
@@ -186,6 +194,37 @@ def test_git_is_blocked_through_symlinks(repo, workspace):
     for path in ["internals/config", "sub/.git/app.py"]:
         with pytest.raises(PathError, match="off limits"):
             workspace.resolve(path)
+
+
+def link_dir(kind, link, target):
+    """Create a directory symlink, or a junction, which Windows allows anyone."""
+    if kind == "symlink":
+        make_symlink(link, target)
+    elif sys.platform != "win32":
+        pytest.skip("junctions only exist on Windows")
+    else:
+        import _winapi
+
+        _winapi.CreateJunction(str(target), str(link))
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_agent_folder_is_blocked_through_links(repo, workspace, kind):
+    (repo / ".agent" / "runs").mkdir(parents=True)
+    link_dir(kind, repo / "runs-link", repo / ".agent" / "runs")
+    link_dir(kind, repo / "src" / "root-link", repo)
+    for path in ["runs-link/x.jsonl", "src/root-link/.agent/runs"]:
+        with pytest.raises(PathError, match="inside .agent"):
+            workspace.resolve(path)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "junction"])
+def test_agent_folder_that_is_a_link_is_blocked(repo, workspace, kind):
+    link_dir(kind, repo / ".agent", repo / "src")
+    with pytest.raises(PathError, match="inside .agent"):
+        workspace.resolve(".agent/app.py")
+    # The folder it points to is still allowed.
+    assert workspace.resolve("src/app.py") == workspace.root / "src" / "app.py"
 
 
 def test_symlink_loops_are_blocked(repo, workspace):

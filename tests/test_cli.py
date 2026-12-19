@@ -10,13 +10,17 @@ import pytest
 from typer.testing import CliRunner
 
 import devloop
-from devloop import cli, repomap
+from devloop import cli, repomap, transcript
 from devloop.agent import AgentResult
 from devloop.context import ContextTrimmer
 from devloop.contracts import (
     AssistantMessage,
     LLMError,
     LLMResponse,
+    ModelReplied,
+    RunFinished,
+    RunStarted,
+    StepStarted,
     ToolCall,
     ToolResult,
     ToolResultsMessage,
@@ -25,6 +29,7 @@ from devloop.contracts import (
 )
 from devloop.fakes import FakeLLMClient
 from devloop.repomap import estimate_tokens
+from devloop.transcript import TranscriptWriter, load_transcript
 
 PROJECT = Path(__file__).parent.parent
 
@@ -74,7 +79,9 @@ def use_client(monkeypatch):
 
 
 def invoke(*args, input=None):
-    return CliRunner().invoke(cli.app, [str(arg) for arg in args], input=input)
+    """Run devloop with these arguments, picking the app the way main does."""
+    argv = [str(arg) for arg in args]
+    return CliRunner().invoke(cli.dispatch(argv), argv, input=input)
 
 
 def invoke_no_plan(*args, input=None):
@@ -1068,3 +1075,369 @@ def test_trims_are_reported(repo, use_client):
     result = invoke("read it", *options, "--verbose")
     assert result.exit_code == 0, result.output
     assert "Context" not in result.output
+
+
+# --- Transcripts --------------------------------------------------------------
+
+
+def transcripts(repo):
+    return sorted((repo / ".agent" / "runs").glob("*.jsonl"))
+
+
+def test_help_mentions_the_commands_for_saved_runs():
+    output = invoke("--help").output
+    assert "--no-transcript" in output
+    assert "devloop runs " in output
+    assert "devloop replay [RUN] " in output
+
+
+def test_dispatch_sends_runs_and_replay_to_the_tools_app():
+    assert cli.dispatch(["runs"]) is cli.tools_app
+    assert cli.dispatch(["replay", "2", "--speed", "1"]) is cli.tools_app
+    for argv in ([], ["fix it"], ["runs it"], ["--help"], ["-C", "repo", "runs"]):
+        assert cli.dispatch(argv) is cli.app
+
+
+def test_main_uses_dispatch(repo, monkeypatch, capsys):
+    monkeypatch.setattr(sys, "argv", ["devloop", "runs", "-C", str(repo)])
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main()
+    assert excinfo.value.code == 0
+    assert "No runs yet in " in capsys.readouterr().out
+
+
+def test_a_run_saves_the_events_it_shows(repo, use_client, monkeypatch):
+    shown = []
+
+    class Renderer(cli.EventRenderer):
+        def __call__(self, event):
+            shown.append(event)
+            super().__call__(event)
+
+    monkeypatch.setattr(cli, "EventRenderer", Renderer)
+    use_client(FakeLLMClient([LIST, DONE]))
+    result = invoke("what is here?", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    [path] = transcripts(repo)
+    saved = load_transcript(path)
+    assert [event.model_dump() for _, event in saved.events] == [
+        event.model_dump() for event in shown
+    ]
+    assert [event.type for event in shown] == [
+        *("run_started", "step_started", "model_replied", "tool_started"),
+        *("tool_finished", "step_started", "model_replied", "run_finished"),
+    ]
+    assert saved.finished
+    root = repo.resolve()
+    assert result.output.splitlines()[-1] == (
+        f"Transcript: {root / '.agent' / 'runs' / path.name}  "
+        f"(replay: devloop replay -C {cli._quote(str(root))})"
+    )
+
+
+def test_the_transcript_line_in_the_repo_and_the_verbose_header(
+    repo, use_client, monkeypatch
+):
+    monkeypatch.chdir(repo)
+    use_client(FakeLLMClient([DONE]))
+    result = invoke("go", "-v")
+
+    [path] = transcripts(repo)
+    shown = f".agent/runs/{path.name}"
+    assert result.output.endswith(f"\nTranscript: {shown}  (replay: devloop replay)\n")
+    row = header_row(result.output, "Transcript")
+    assert re.search(rf"Transcript +{re.escape(shown)} ", row)
+    use_client(FakeLLMClient([DONE]))
+    assert " Transcript " not in invoke("go").output
+
+
+def test_no_transcript_option(repo, use_client):
+    use_client(FakeLLMClient([LIST, DONE]))
+    result = invoke("go", "-C", repo, "--no-transcript")
+    assert result.exit_code == 0, result.output
+    assert not (repo / ".agent").exists()
+    assert "Transcript" not in result.output
+
+
+@needs_git
+def test_saved_runs_do_not_make_the_repo_dirty(git_repo, use_client):
+    for _ in range(2):
+        use_client(FakeLLMClient([LIST, DONE]))
+        result = invoke("go", "-C", git_repo)
+        assert result.exit_code == 0, result.output
+        assert "No files were changed." in result.output
+    assert len(transcripts(git_repo)) == 2
+    assert git(git_repo, "status", "--porcelain", "--untracked-files=all") == ""
+
+
+@pytest.mark.parametrize("failure", ["folder", "write"])
+def test_a_transcript_that_cannot_be_saved_does_not_stop_the_run(
+    repo, use_client, monkeypatch, failure
+):
+    if failure == "folder":
+        (repo / ".agent").write_text("a file where the folder should be")
+    else:
+        write = transcript.TranscriptWriter._write
+        lines = []
+
+        def fill_the_disk(self, line):
+            lines.append(line)
+            if len(lines) > 3:
+                raise OSError(28, "No space left on device")
+            write(self, line)
+
+        monkeypatch.setattr(transcript.TranscriptWriter, "_write", fill_the_disk)
+    use_client(FakeLLMClient([LIST, DONE]))
+    result = invoke("what is here?", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    assert result.output.count("Could not save the transcript: ") == 1
+    assert "shopcart/cart.py" in result.output
+    assert " Done " in result.output
+    assert "Transcript:" not in result.output
+
+
+def test_ctrl_c_leaves_a_transcript_that_replays_as_unfinished(repo, use_client):
+    class InterruptedClient:
+        def complete(self, request):
+            raise KeyboardInterrupt
+
+    use_client(InterruptedClient())
+    result = invoke("go", "-C", repo)
+    assert result.exit_code == 130
+    [path] = transcripts(repo)
+    saved = load_transcript(path)
+    assert [event.type for _, event in saved.events] == ["run_started", "step_started"]
+    assert not saved.finished
+    assert result.output.splitlines()[-1].startswith("Transcript: ")
+
+    replay = invoke("replay", "-C", repo)
+    assert replay.exit_code == 0, replay.output
+    assert "─ Step 1 ─" in replay.output
+    assert replay.output.endswith(
+        "\nThis run did not finish (it was interrupted or crashed).\n"
+    )
+
+
+def test_runs_lists_the_saved_runs(repo, use_client, monkeypatch):
+    # Wide enough for the whole 50 characters of a task.
+    monkeypatch.setenv("COLUMNS", "140")
+    result = invoke("runs", "-C", repo)
+    assert result.exit_code == 0
+    assert result.output == f"No runs yet in {repo.resolve() / '.agent' / 'runs'}.\n"
+
+    long_task = "a task that goes on " + "and on " * 10
+    for task, script in [
+        ("first task", [LIST, DONE]),
+        ("second task", [LLMError("503")]),
+        (long_task, [LIST, LIST, SUMMARY]),
+    ]:
+        use_client(FakeLLMClient(script))
+        invoke(task, "-C", repo, "--max-steps", 2)
+    result = invoke("runs", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    started = r"\d{4}-\d\d-\d\d \d\d:\d\d"
+    shortened = re.escape(long_task[:49] + "…")
+    for row in [
+        rf"1 +{started} +step_limit +2 +0 +{shortened}",
+        rf"2 +{started} +llm_error +1 +0 +second task",
+        rf"3 +{started} +completed +2 +0 +first task",
+    ]:
+        assert re.search(rf"\n +{row} *\n", result.output), result.output
+    # Only the task gets shorter in a narrower terminal.
+    monkeypatch.setenv("COLUMNS", "80")
+    narrow = invoke("runs", "-C", repo).output
+    assert re.search(r"# +Started +Status +Steps +Tokens +Task", narrow)
+    cut_row = rf"\n +1 +{started} +step_limit +2 +0 +a task that [^\n]+…"
+    assert re.search(cut_row, narrow)
+    limited = invoke("runs", "-C", repo, "--limit", 2).output
+    assert "first task" not in limited
+    assert "… and 1 older run. Show more with --limit." in limited
+
+
+def test_replay_shows_what_the_run_showed(repo, use_client):
+    use_client(FakeLLMClient([LIST, use_tool("run_tests"), DONE]))
+    live = invoke("check the tests", "-C", repo)
+    assert live.exit_code == 1, live.output
+    [path] = transcripts(repo)
+    shown = [
+        line
+        for line in live.output.splitlines()
+        if not line.startswith(("Not a git repository", "Transcript: "))
+    ]
+    for key in [
+        " check the tests ",
+        "→ list_files()",
+        "→ run_tests()",
+        "The agent finished, but the last test run failed.",
+        "Tests   4 failed",
+    ]:
+        assert any(key in line for line in shown), key
+
+    for ref in [[], ["1"], [path.name[:24]], [path]]:
+        replay = invoke("replay", *ref, "-C", repo)
+        assert replay.exit_code == 0, replay.output
+        banner, *replayed = replay.output.splitlines()
+        assert banner.startswith(f"Replay of {path.name} · recorded ")
+        assert banner.endswith(" · gemini-3.8-flash")
+        assert replayed == shown
+
+    verbose = invoke("replay", "-v", "-C", repo).output
+    assert "tests/test_pagination.py" in verbose
+    assert "more lines)" not in verbose
+    row = header_row(verbose, "Repo map")
+    assert re.search(r"13 files · ~\d+ tokens · level 1 ", row)
+
+
+def test_replay_shows_the_settings_of_the_run(repo, use_client):
+    use_client(FakeLLMClient([DONE]))
+    options = ("--yes", "--test-cmd", "make check", "--no-repo-map", "--max-steps", 7)
+    live = invoke("go", "-C", repo, "--model", "other-model", *options).output
+    replay = invoke("replay", "-C", repo).output
+    for label in ("Task", "Repo", "Model", "Mode", "Tests", "Max steps", "Repo map"):
+        assert header_row(replay, label) == header_row(live, label)
+    assert "auto-approve" in header_row(replay, "Mode")
+    assert "make check" in header_row(replay, "Tests")
+    assert re.search(r"Repo map +off ", header_row(replay, "Repo map"))
+
+
+def test_replay_calls_no_model_runs_no_tools_and_changes_no_files(
+    repo, use_client, monkeypatch
+):
+    use_client(FakeLLMClient([EDIT, SHELL, DONE]))
+    assert invoke_no_plan("rename it", "-C", repo, "--yes").exit_code == 0
+    # Were the command run again, it would make this file again.
+    (repo / "marker.txt").unlink()
+
+    def snapshot():
+        return {
+            path: (path.stat().st_mtime_ns, path.read_bytes())
+            for path in repo.rglob("*")
+            if path.is_file()
+        }
+
+    before = snapshot()
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("a replay must not do this")
+
+    for name in ("make_client", "run_agent", "make_edit_tools", "make_shell_tools"):
+        monkeypatch.setattr(cli, name, forbidden)
+    result = invoke("replay", "-C", repo)
+
+    assert result.exit_code == 0, result.output
+    assert "→ edit_file(" in result.output
+    assert "→ run_shell(" in result.output
+    assert snapshot() == before
+
+
+def test_replay_errors_exit_2(repo, use_client, tmp_path):
+    result = invoke("replay", "-C", repo)
+    assert result.exit_code == 2
+    assert "No runs yet in " in result.output
+
+    use_client(FakeLLMClient([DONE]))
+    invoke("go", "-C", repo)
+    result = invoke("replay", "nothing-like-it", "-C", repo)
+    assert result.exit_code == 2
+    assert "matches 'nothing-like-it'" in result.output
+
+    notes = tmp_path / "notes.txt"
+    notes.write_text("hello\n")
+    result = invoke("replay", notes, "-C", repo)
+    assert result.exit_code == 2
+    assert "notes.txt is not a devloop transcript." in result.output
+    assert "Traceback" not in result.output
+
+
+def save_run(repo, timed_events):
+    """Save a transcript whose events happened at the given seconds."""
+    times = iter([0.0, *(t for t, _ in timed_events)])
+    writer = TranscriptWriter(repo, meta={"task": "go"}, clock=lambda: next(times))
+    for _, event in timed_events:
+        writer(event)
+    writer.close()
+
+
+@pytest.mark.parametrize(
+    "speed, pauses", [(0, []), (1, [1, 2, 5]), (4, [0.25, 0.5, 4])]
+)
+def test_replay_speed(repo, monkeypatch, speed, pauses):
+    save_run(
+        repo,
+        [
+            (0.0, RunStarted(task="go")),
+            (1.0, StepStarted(step=1)),
+            (3.0, ModelReplied(step=1, response=DONE)),
+            # 16 seconds later, but a replay never waits more than 5.
+            (19.0, RunFinished(status="completed", steps=1, usage=Usage())),
+        ],
+    )
+    sleeps = []
+    monkeypatch.setattr(cli.time, "sleep", sleeps.append)
+    result = invoke("replay", "-C", repo, "--speed", speed)
+
+    assert result.exit_code == 0, result.output
+    assert sleeps == pytest.approx(pauses)
+    assert sum(sleeps) == pytest.approx(sum(pauses))
+    assert "All finished here." in result.output
+
+
+def test_ctrl_c_stops_a_replay(repo, use_client, monkeypatch):
+    use_client(FakeLLMClient([LIST, DONE]))
+    invoke("go", "-C", repo)
+
+    def interrupt(seconds):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli.time, "sleep", interrupt)
+    result = invoke("replay", "-C", repo, "--speed", 1)
+    assert result.exit_code == 130
+    assert "Interrupted" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_replay_reports_lines_it_could_not_read(repo, use_client):
+    use_client(FakeLLMClient([DONE]))
+    invoke("go", "-C", repo)
+    [path] = transcripts(repo)
+    with path.open("a", encoding="utf-8") as file:
+        file.write('garbage\n{"t": 1, "event": {"type": "from_the_future"}}\n')
+
+    result = invoke("replay", "-C", repo)
+    assert result.exit_code == 0, result.output
+    assert " Done " in result.output
+    assert "did not finish" not in result.output
+    assert result.output.endswith("\nSkipped 2 lines that could not be read.\n")
+
+
+def test_replay_shows_the_trimming_of_the_run(repo, use_client):
+    lines = [f"line {n:03d}: " + "some text " * 7 for n in range(100)]
+    (repo / "big.txt").write_text("\n".join(lines) + "\n")
+    read_big = use_tool("read_file", path="big.txt")
+    use_client(FakeLLMClient([read_big] * 6 + [DONE]))
+    options = ("--context-high", 5_000, "--context-low", 3_000)
+    live = invoke("read it", "-C", repo, *options)
+
+    assert live.exit_code == 0, live.output
+    assert re.search(r"Context +trimmed \d+ outputs \(~\dk tokens saved\)", live.output)
+    [path] = transcripts(repo)
+    saved = load_transcript(path).meta["options"]
+    assert (saved["trim"], saved["context_high"], saved["context_low"]) == (
+        True,
+        5_000,
+        3_000,
+    )
+    shown = [
+        line
+        for line in live.output.splitlines()
+        if not line.startswith(("Not a git repository", "Transcript: "))
+    ]
+    assert invoke("replay", "-C", repo).output.splitlines()[1:] == shown
+
+    use_client(FakeLLMClient([DONE]))
+    invoke("go", "-C", repo, "--no-trim")
+    newest = transcript.list_runs(repo.resolve())[0].path
+    assert load_transcript(newest).meta["options"]["trim"] is False
