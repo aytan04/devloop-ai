@@ -72,6 +72,15 @@ class Workspace:
             raise PathError(
                 f"Path '{shown}' is inside .git, which is off limits. {_ADVICE}"
             )
+        # devloop keeps its transcripts in .agent, at the top of the repo. As
+        # for .git, the path as written counts too.
+        written = [part for part in parts if part not in ("", ".")]
+        tops = {path[0].casefold() for path in (written, inside.parts) if path}
+        if ".agent" in tops:
+            raise PathError(
+                f"Path '{shown}' is inside .agent, devloop's own folder, which is "
+                f"off limits. {_ADVICE}"
+            )
         # A resolved path only still contains a symlink if the links form a loop.
         if any(p.is_symlink() for p in (resolved, *resolved.parents)):
             raise PathError(f"Path '{shown}' is a symlink loop. Use another path.")

@@ -424,6 +424,29 @@ def test_listing_falls_back_to_walking_when_git_fails(repo, monkeypatch, error):
     assert runner(Workspace(repo))("list_files") == LISTING
 
 
+@pytest.mark.parametrize("use_git", [False, True], ids=["walk", "git"])
+def test_the_agent_folder_is_never_listed(repo, use_git):
+    (repo / ".agent" / "runs").mkdir(parents=True)
+    (repo / ".agent" / ".gitignore").write_text("*\n")
+    (repo / ".agent" / "runs" / "run.jsonl").write_text('{"helper": 1}\n')
+    if use_git:
+        if shutil.which("git") is None:
+            pytest.skip("needs git")
+        git(repo, "init", "-q")
+        # Even files that git tracks are left out.
+        git(repo, "add", "--force", ".agent")
+    workspace = SpyWorkspace(repo)
+    call = runner(workspace)
+
+    listing = call("list_files").split("\n")
+    assert "src/app.py" in listing
+    assert not [name for name in listing if name.startswith(".agent")]
+    assert ".agent" not in call("search", pattern="helper")
+    if not use_git:
+        # The walk does not even look inside.
+        assert not [path for path in workspace.resolved if path.startswith(".agent")]
+
+
 def test_git_venv_and_pycache_folders_are_never_listed(call, repo):
     # The fixture has files in .venv and __pycache__. This .git is not a real
     # repo, so git fails and the folders are walked.

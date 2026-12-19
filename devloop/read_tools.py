@@ -39,6 +39,7 @@ GIT_TIMEOUT_SECONDS = 10
 _SKIPPED_DIRS = frozenset(
     {
         ".git",
+        ".agent",
         ".venv",
         "venv",
         "node_modules",

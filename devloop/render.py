@@ -75,12 +75,13 @@ class EventRenderer:
         console: Console,
         *,
         verbose: bool = False,
-        repo: Path | None = None,
+        repo: Path | str | None = None,
         model: str | None = None,
         max_steps: int | None = None,
         auto_approve: bool = False,
         tests: str | None = None,
         repo_map: str | None = None,
+        transcript: str | None = None,
     ):
         self._console = console
         self._verbose = verbose
@@ -90,6 +91,7 @@ class EventRenderer:
         self._auto_approve = auto_approve
         self._tests = tests
         self._repo_map = repo_map
+        self._transcript = transcript
         self._test_result: RunResult | None = None
         self._trimmed_outputs = 0
         self._saved_tokens = 0
@@ -169,6 +171,8 @@ class EventRenderer:
             rows.append(("Max steps", str(self._max_steps)))
         if self._repo_map is not None:
             rows.append(("Repo map", self._repo_map))
+        if self._transcript is not None:
+            rows.append(("Transcript", self._transcript))
         self._console.print(Panel(_table(rows), title="devloop", border_style="blue"))
 
     def _reply(self, event: ModelReplied) -> None:

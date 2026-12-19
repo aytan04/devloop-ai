@@ -5,13 +5,17 @@ import re
 import shlex
 import subprocess
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
+from rich import box
 from rich.console import Console
 from rich.panel import Panel
+from rich.table import Table
 from rich.text import Text
 
 from devloop import __version__
@@ -45,6 +49,16 @@ from devloop.repomap import RepoMap, build_repo_map
 from devloop.runner import SubprocessRunner
 from devloop.shell_tools import make_shell_tools
 from devloop.stop import StopPolicy, run_succeeded
+from devloop.transcript import (
+    RUNS_DIR,
+    RunSummary,
+    Transcript,
+    TranscriptError,
+    TranscriptWriter,
+    find_run,
+    list_runs,
+    load_transcript,
+)
 from devloop.workspace import Workspace
 
 # A run that finished exits with 1 instead of 0 if its last test run failed.
@@ -62,6 +76,11 @@ _SETUP_ERROR = 2
 _INTERRUPTED = 130
 
 _MAX_LISTED_FILES = 10
+_MAX_TASK_CHARS = 50
+# The longest pause between two events in a replay, in seconds.
+_MAX_REPLAY_PAUSE = 5.0
+_TIME_FORMAT = "%Y-%m-%d %H:%M"
+_DEFAULT_TESTS = "pytest (default)"
 
 _MISSING_KEY = """\
 GEMINI_API_KEY is not set.
@@ -69,8 +88,22 @@ GEMINI_API_KEY is not set.
   Windows PowerShell:  $env:GEMINI_API_KEY="..."
 """
 
+# Help text is Rich markup: the backslash keeps [RUN] from being read as a
+# style, and is not shown, so the columns line up on screen.
+_EPILOG = """\
+More commands:
+
+  devloop runs            List the runs saved in .agent/runs, newest first.
+  devloop replay \\[RUN]    Show a saved run again, without calling the model.
+
+Add --help after either one to see its options.
+"""
+
 # Local variables stay out of tracebacks, because they can hold the API key.
 app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
+# The commands that are not a task: "devloop runs" and "devloop replay". main
+# picks the app with dispatch.
+tools_app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
 
 
 def make_client(model: str) -> LLMClient:
@@ -92,7 +125,7 @@ def _print_version(value: bool) -> None:
         raise typer.Exit()
 
 
-@app.command()
+@app.command(epilog=_EPILOG)
 def run(
     task: Annotated[str, typer.Argument(help="What the agent should do.")],
     repo: Annotated[
@@ -196,6 +229,13 @@ def run(
             "--no-trim", help="Always send the model the whole history, untrimmed."
         ),
     ] = False,
+    no_transcript: Annotated[
+        bool,
+        typer.Option(
+            "--no-transcript",
+            help="Do not save the run's events in .agent/runs for devloop replay.",
+        ),
+    ] = False,
     verbose: Annotated[
         bool,
         typer.Option("--verbose", "-v", help="Show full tool output and token usage."),
@@ -243,6 +283,33 @@ def run(
         raise typer.Exit(_SETUP_ERROR) from None
 
     console = Console()
+    writer = None
+    if not no_transcript:
+        writer = TranscriptWriter(
+            workspace.root,
+            meta={
+                "task": task,
+                "model": model,
+                "max_steps": max_steps,
+                "options": {
+                    "auto_approve": yes,
+                    "plan": not no_plan,
+                    "test_command": config.test_command,
+                    "repo_map_tokens": budget,
+                    "repo_map": _repo_map_info(repo_map),
+                    "max_tokens_total": max_tokens_total,
+                    "repeat_limit": repeat_limit,
+                    "wrap_up": not no_wrap_up,
+                    "trim": not no_trim,
+                    "context_high": context_high,
+                    "context_low": context_low,
+                },
+            },
+            on_error=lambda message: errors.print(
+                Text(clean_text(message), "yellow"), soft_wrap=True
+            ),
+        )
+    transcript = writer.path if writer else None
     renderer = EventRenderer(
         console,
         verbose=verbose,
@@ -250,8 +317,13 @@ def run(
         model=model,
         max_steps=max_steps,
         auto_approve=yes,
-        tests=config.test_command or "pytest (default)",
-        repo_map=_describe_repo_map(repo_map, verbose),
+        tests=config.test_command or _DEFAULT_TESTS,
+        repo_map=_describe_repo_map(_repo_map_info(repo_map), verbose),
+        transcript=(
+            _transcript_location(workspace.root, transcript)[0]
+            if verbose and transcript
+            else None
+        ),
     )
     approver = None if yes else Approver(console, before_prompt=renderer.close)
     state = PlanState()
@@ -275,15 +347,25 @@ def run(
 
     def on_event(event: Event) -> None:
         if isinstance(event, RunFinished):
-            # The panel at the end shows the tests, which the event leaves out.
+            # The panel at the end shows the tests and the trimming, which the
+            # event leaves out. The transcript saves them for a replay.
             renderer.set_test_result(policy.last_result)
+            if writer is not None:
+                writer.set_test_result(policy.last_result)
             if trimmer is not None:
-                renderer.set_context_stats(trimmer.trimmed_count, trimmer.saved_tokens)
+                stats = (trimmer.trimmed_count, trimmer.saved_tokens)
+                renderer.set_context_stats(*stats)
+                if writer is not None:
+                    writer.set_context_stats(*stats)
         renderer(event)
+        # The writer comes second and never raises, so it cannot change what
+        # is shown.
+        if writer is not None:
+            writer(event)
 
     context = PromptContext.detect(
         workspace.root,
-        test_command=config.test_command or "pytest (default)",
+        test_command=config.test_command or _DEFAULT_TESTS,
         asks_approval=not yes,
         max_steps=max_steps,
         plan=not no_plan,
@@ -317,6 +399,9 @@ def run(
         raise
     finally:
         renderer.close()
+        if writer is not None:
+            writer.close()
+            _print_transcript(console, workspace.root, writer.path)
     raise typer.Exit(_exit_code(result.status, policy.last_result))
 
 
@@ -367,13 +452,41 @@ def _make_repo_map(
         return None
 
 
-def _describe_repo_map(repo_map: RepoMap | None, verbose: bool) -> str:
-    """The header's Repo map row: how big the map is, or "off"."""
+def _repo_map_info(repo_map: RepoMap | None) -> dict[str, int] | None:
+    """The size of the map, as a transcript saves it. None if it is off."""
     if repo_map is None:
+        return None
+    return {
+        "files": repo_map.files_total,
+        "est_tokens": repo_map.est_tokens,
+        "level": repo_map.level,
+    }
+
+
+def _describe_repo_map(info: Mapping[str, int] | None, verbose: bool) -> str:
+    """The header's Repo map row, from _repo_map_info: how big the map is, or "off"."""
+    if info is None:
         return "off"
-    files = count(repo_map.files_total, "file", "files")
-    size = f"{files} · ~{repo_map.est_tokens:,} tokens"
-    return f"{size} · level {repo_map.level}" if verbose else size
+    files = count(info["files"], "file", "files")
+    size = f"{files} · ~{info['est_tokens']:,} tokens"
+    return f"{size} · level {info['level']}" if verbose else size
+
+
+def _print_transcript(console: Console, root: Path, path: Path | None) -> None:
+    """Print where the transcript is, unless it could not be written."""
+    if path is None:
+        return  # The writer has said why.
+    shown, replay = _transcript_location(root, path)
+    message = f"Transcript: {shown}  (replay: {replay})"
+    console.print(Text(clean_text(message), "dim"), soft_wrap=True)
+
+
+def _transcript_location(root: Path, path: Path) -> tuple[str, str]:
+    """Return the transcript's path, and the command that replays it."""
+    if Path.cwd() == root:
+        return path.relative_to(root).as_posix(), "devloop replay"
+    # Elsewhere, a path relative to the repo would be relative to nothing.
+    return str(path), f"devloop replay -C {_quote(str(root))}"
 
 
 def _check_git_status(
@@ -500,9 +613,200 @@ def _quote(argument: str) -> str:
     return shlex.quote(argument)
 
 
+# --- Saved runs ---------------------------------------------------------------
+
+_RunsRepo = Annotated[
+    Path,
+    typer.Option(
+        "--repo", "-C", exists=True, file_okay=False, help="Repository of the runs."
+    ),
+]
+
+
+@tools_app.command("runs")
+def runs_command(
+    repo: _RunsRepo = Path("."),
+    limit: Annotated[
+        int, typer.Option("--limit", min=1, help="Most runs to show.")
+    ] = 20,
+) -> None:
+    """List the runs saved in the repository's .agent/runs, newest first."""
+    console = Console()
+    root = repo.resolve()
+    runs = list_runs(root)
+    if not runs:
+        console.print(Text(f"No runs yet in {root / RUNS_DIR}."), soft_wrap=True)
+        return
+    table = Table(box=box.SIMPLE_HEAD)
+    table.add_column("#", justify="right", no_wrap=True)
+    table.add_column("Started", no_wrap=True)
+    table.add_column("Status", no_wrap=True)
+    table.add_column("Steps", justify="right", no_wrap=True)
+    table.add_column("Tokens", justify="right", no_wrap=True)
+    # Only the task can wrap, so a narrow terminal shortens it alone. Rich
+    # would otherwise squeeze the other columns, even to nothing.
+    table.add_column("Task")
+    for number, summary in enumerate(runs[:limit], start=1):
+        task = _one_line(summary.task, _MAX_TASK_CHARS)
+        table.add_row(
+            str(number),
+            _local_time(summary.started_at),
+            Text(summary.status, _status_style(summary)),
+            "-" if summary.steps is None else str(summary.steps),
+            "-" if summary.total_tokens is None else f"{summary.total_tokens:,}",
+            Text(task, no_wrap=True, overflow="ellipsis"),
+        )
+    console.print(table)
+    hidden = len(runs) - limit
+    if hidden > 0:
+        older = count(hidden, "older run", "older runs")
+        console.print(Text(f"… and {older}. Show more with --limit.", "dim"))
+
+
+@tools_app.command("replay")
+def replay_command(
+    run_name: Annotated[
+        str,
+        typer.Argument(
+            metavar="RUN",
+            help="Which run: last, its number in devloop runs, the start or "
+            "any part of its file name, or the path of a transcript.",
+        ),
+    ] = "last",
+    repo: _RunsRepo = Path("."),
+    speed: Annotated[
+        float,
+        typer.Option(
+            "--speed",
+            min=0,
+            help="Pause between events as the run did, this many times faster. "
+            "0 shows the whole run at once.",
+        ),
+    ] = 0,
+    verbose: Annotated[
+        bool,
+        typer.Option("--verbose", "-v", help="Show full tool output and token usage."),
+    ] = False,
+) -> None:
+    """Show a saved run again, the way it was shown live.
+
+    The model is not called, no tools run and no files change.
+    """
+    console = Console()
+    errors = Console(stderr=True)
+    try:
+        transcript = load_transcript(find_run(repo.resolve(), run_name))
+    except TranscriptError as exc:
+        errors.print(Text(clean_text(str(exc)), "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
+
+    console.print(Text(_replay_banner(transcript), "dim"), soft_wrap=True)
+    renderer = _replay_renderer(console, transcript.meta, verbose)
+    previous = None
+    try:
+        for t, event in transcript.events:
+            if speed > 0 and previous is not None:
+                time.sleep(min(max(t - previous, 0) / speed, _MAX_REPLAY_PAUSE))
+            previous = t
+            if isinstance(event, RunFinished):
+                renderer.set_test_result(transcript.tests)
+                renderer.set_context_stats(
+                    transcript.trimmed_outputs, transcript.saved_tokens
+                )
+            renderer(event)
+    except KeyboardInterrupt:
+        renderer.close()
+        errors.print("Interrupted")
+        raise typer.Exit(_INTERRUPTED) from None
+    finally:
+        renderer.close()
+    if not transcript.finished:
+        message = "This run did not finish (it was interrupted or crashed)."
+        console.print(Text(message, "yellow"))
+    if transcript.skipped:
+        lines = count(transcript.skipped, "line", "lines")
+        console.print(Text(f"Skipped {lines} that could not be read.", "dim"))
+
+
+def _replay_banner(transcript: Transcript) -> str:
+    parts = [f"Replay of {transcript.path.name}"]
+    if transcript.started_at is not None:
+        parts.append(f"recorded {_local_time(transcript.started_at)}")
+    model = transcript.meta.get("model")
+    if isinstance(model, str) and model:
+        parts.append(model)
+    return clean_text(" · ".join(parts))
+
+
+def _replay_renderer(
+    console: Console, meta: Mapping[str, Any], verbose: bool
+) -> EventRenderer:
+    """Return a renderer whose header shows the recorded run's settings.
+
+    The transcript may have been edited, so values of the wrong type are left
+    out instead of trusted.
+    """
+    options = meta.get("options")
+    options = options if isinstance(options, dict) else {}
+    tests = None
+    if "test_command" in options:
+        command = options["test_command"]
+        tests = command if isinstance(command, str) and command else _DEFAULT_TESTS
+    repo_map = None
+    if "repo_map" in options:
+        repo_map = _describe_repo_map(_saved_repo_map(options["repo_map"]), verbose)
+    repo, model, max_steps = (meta.get(key) for key in ("repo", "model", "max_steps"))
+    return EventRenderer(
+        console,
+        verbose=verbose,
+        repo=repo if isinstance(repo, str) else None,
+        model=model if isinstance(model, str) else None,
+        max_steps=max_steps if isinstance(max_steps, int) else None,
+        auto_approve=options.get("auto_approve") is True,
+        tests=tests,
+        repo_map=repo_map,
+    )
+
+
+def _saved_repo_map(value: Any) -> dict[str, int] | None:
+    """The map's size from a transcript, or None if it was off or is invalid."""
+    keys = ("files", "est_tokens", "level")
+    if isinstance(value, dict) and all(isinstance(value.get(k), int) for k in keys):
+        return {key: value[key] for key in keys}
+    return None
+
+
+def _status_style(summary: RunSummary) -> str:
+    """The colour of the title of the run's final panel."""
+    if summary.status in ("llm_error", "unreadable"):
+        return "red"
+    return "green" if summary.succeeded else "yellow"
+
+
+def _local_time(value: datetime | None) -> str:
+    return "?" if value is None else value.astimezone().strftime(_TIME_FORMAT)
+
+
+def _one_line(text: str, limit: int) -> str:
+    text = " ".join(clean_text(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+# --- Entry point --------------------------------------------------------------
+
+
+def dispatch(argv: Sequence[str]) -> typer.Typer:
+    """Return the app for the arguments after the program name.
+
+    tools_app runs "devloop runs" and "devloop replay", and app everything
+    else, so devloop "<task>" works as it always did.
+    """
+    return tools_app if list(argv[:1]) in (["runs"], ["replay"]) else app
+
+
 def main() -> None:
     # Output piped on Windows may use an encoding without characters like ✓.
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(errors="replace")
-    app()
+    dispatch(sys.argv[1:])()
