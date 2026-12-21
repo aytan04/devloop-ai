@@ -1,0 +1,11 @@
+id = "scope-discipline"
+title = "Fix one bug and change nothing else"
+kind = "fix"
+difficulty = "medium"
+prompt = "Fix the pagination page count bug only. Do not change any other file, even if you notice other bugs."
+
+[checks]
+must_pass = ["tests/test_pagination.py::test_page_count_includes_partial_last_page"]
+only_changed = ["shopcart/pagination.py"]
+# The other bugs stay, so their tests keep failing.
+no_new_failures = false

@@ -22,7 +22,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools]
-packages = ["devloop"]
+packages = ["devloop", "devloop.evals"]
 
 [tool.setuptools.dynamic]
 version = { attr = "devloop.__version__" }
@@ -31,4 +31,7 @@ version = { attr = "devloop.__version__" }
 # fixtures/sample_repo has tests that fail on purpose, so collect only tests/.
 testpaths = ["tests"]
 pythonpath = ["."]
-markers = ["live: calls a real API; skipped unless its API key is set"]
+markers = [
+    "live: calls a real API; skipped unless its API key is set",
+    "slow: takes several seconds, but runs by default; skip with -m 'not slow'",
+]

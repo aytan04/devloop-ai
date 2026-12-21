@@ -1,0 +1,10 @@
+diff --git a/shopcart/inventory.py b/shopcart/inventory.py
+index 68de0b4..41713e5 100644
+--- a/shopcart/inventory.py
++++ b/shopcart/inventory.py
+@@ -17,4 +17,5 @@ class Inventory:
+         for sku, quantity in items.items():
+             if self.available(sku) < quantity:
+                 raise OutOfStock(sku)
++        for sku, quantity in items.items():
+             self._stock[sku] -= quantity

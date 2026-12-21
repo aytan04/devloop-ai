@@ -1,8 +1,10 @@
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
+import threading
 import time
 import tracemalloc
 
@@ -156,6 +158,26 @@ def test_secrets_are_not_passed_on(tmp_path, monkeypatch):
     assert env["NO_COLOR"] == "1"
     assert env["GIT_TERMINAL_PROMPT"] == "0"
     assert env["PYTHONUNBUFFERED"] == "1"
+
+
+def test_keep_secrets_passes_them_on(tmp_path, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "hunter2-for-devloop")
+    code = "import os; print(os.environ['GEMINI_API_KEY'])"
+    result = python(code, tmp_path, keep_secrets=True)
+    assert result.output == "hunter2-for-devloop\n"
+
+
+def test_ctrl_c_is_noticed_while_a_long_command_runs(tmp_path):
+    # On Windows, Ctrl+C reaches Python only between waits for the command.
+    timer = threading.Timer(1, signal.raise_signal, args=(signal.SIGINT,))
+    start = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            python("import time; time.sleep(30)", tmp_path, timeout=60)
+    finally:
+        timer.cancel()
+    assert time.monotonic() - start < 10
 
 
 def test_extra_environment(tmp_path):

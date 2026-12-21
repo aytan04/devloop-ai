@@ -1,0 +1,14 @@
+diff --git a/shopcart/cart.py b/shopcart/cart.py
+index e1be886..a0409b1 100644
+--- a/shopcart/cart.py
++++ b/shopcart/cart.py
+@@ -11,7 +11,8 @@ class Cart:
+         """Add a product; adding the same SKU again increases its quantity."""
+         if quantity < 1:
+             raise ValueError("quantity must be at least 1")
+-        self._lines[product.sku] = (product, quantity)
++        _, current = self._lines.get(product.sku, (product, 0))
++        self._lines[product.sku] = (product, current + quantity)
+ 
+     def quantities(self) -> dict[str, int]:
+         return {sku: quantity for sku, (_, quantity) in self._lines.items()}

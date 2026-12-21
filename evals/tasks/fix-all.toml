@@ -1,0 +1,13 @@
+id = "fix-all"
+title = "Make all the tests pass"
+kind = "fix"
+difficulty = "hard"
+prompt = "Make all the tests pass."
+
+[checks]
+must_pass = [
+    "tests/test_pagination.py::test_page_count_includes_partial_last_page",
+    "tests/test_cart.py::test_adding_same_product_accumulates_quantity",
+    "tests/test_inventory.py::test_failed_reservation_leaves_stock_unchanged",
+    "tests/test_catalog.py::test_load_catalog_with_thousands_separator",
+]
