@@ -1,0 +1,50 @@
+diff --git a/shopcart/cart.py b/shopcart/cart.py
+index e1be886..a0409b1 100644
+--- a/shopcart/cart.py
++++ b/shopcart/cart.py
+@@ -11,7 +11,8 @@ class Cart:
+         """Add a product; adding the same SKU again increases its quantity."""
+         if quantity < 1:
+             raise ValueError("quantity must be at least 1")
+-        self._lines[product.sku] = (product, quantity)
++        _, current = self._lines.get(product.sku, (product, 0))
++        self._lines[product.sku] = (product, current + quantity)
+ 
+     def quantities(self) -> dict[str, int]:
+         return {sku: quantity for sku, (_, quantity) in self._lines.items()}
+diff --git a/shopcart/inventory.py b/shopcart/inventory.py
+index 68de0b4..41713e5 100644
+--- a/shopcart/inventory.py
++++ b/shopcart/inventory.py
+@@ -17,4 +17,5 @@ class Inventory:
+         for sku, quantity in items.items():
+             if self.available(sku) < quantity:
+                 raise OutOfStock(sku)
++        for sku, quantity in items.items():
+             self._stock[sku] -= quantity
+diff --git a/shopcart/money.py b/shopcart/money.py
+index 11d9eb5..c6ab2ef 100644
+--- a/shopcart/money.py
++++ b/shopcart/money.py
+@@ -3,7 +3,7 @@
+ 
+ def parse_price(text: str) -> int:
+     """Parse a price such as "$19.99" or "1,250" into cents."""
+-    cleaned = text.strip().lstrip("$").replace(",", ".")
++    cleaned = text.strip().lstrip("$").replace(",", "")
+     parts = cleaned.split(".")
+     dollars = int(parts[0])
+     cents = int(parts[1].ljust(2, "0")[:2]) if len(parts) > 1 else 0
+diff --git a/shopcart/pagination.py b/shopcart/pagination.py
+index 548dc93..18545dc 100644
+--- a/shopcart/pagination.py
++++ b/shopcart/pagination.py
+@@ -5,7 +5,7 @@ def page_count(total_items: int, per_page: int) -> int:
+     """Number of pages needed to show every item."""
+     if per_page < 1:
+         raise ValueError("per_page must be at least 1")
+-    return total_items // per_page
++    return (total_items + per_page - 1) // per_page
+ 
+ 
+ def paginate(items: list, page: int, per_page: int) -> list:

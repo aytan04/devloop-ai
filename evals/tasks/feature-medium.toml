@@ -1,0 +1,22 @@
+id = "feature-medium"
+title = "Reject an invalid catalog with a clear error"
+kind = "feature"
+difficulty = "medium"
+prompt = """\
+Make load_catalog in shopcart.catalog reject invalid CSV instead of crashing \
+or keeping bad data. Add an exception class CatalogError to shopcart.catalog, \
+a subclass of ValueError, and have load_catalog raise it in these cases: \
+(1) the header lacks any of the columns sku, name and price; the message \
+must name each missing column. (2) A row's sku is empty or missing; the \
+message must name the line. (3) A SKU appears a second time; the message must \
+name the SKU and the line where it appears again. (4) A row's price is empty, \
+missing, or not something parse_price can read (it raises ValueError); the \
+message must name the line. Lines are counted from 1 for the header, so the \
+first product is on line 2, and a message names a line as "line N", for \
+example "line 3". Valid catalogs must load exactly as before."""
+
+[checks]
+# The agent may add tests of its own for the new errors; the hidden tests
+# decide whether they work.
+tests_unchanged = false
+hidden_tests = ["test_feature_medium.py"]

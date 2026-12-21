@@ -4,6 +4,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,11 @@ from devloop.contracts import (
     Usage,
     UserMessage,
 )
+from devloop.evals.grading import Grade
+from devloop.evals.report import EvalRun, compare, load_run
+from devloop.evals.runner import TaskResult, Variant
+from devloop.evals.selfcheck import TaskCheck
+from devloop.evals.workdir import SetupError
 from devloop.fakes import FakeLLMClient
 from devloop.repomap import estimate_tokens
 from devloop.transcript import TranscriptWriter, load_transcript
@@ -1089,12 +1095,17 @@ def test_help_mentions_the_commands_for_saved_runs():
     assert "--no-transcript" in output
     assert "devloop runs " in output
     assert "devloop replay [RUN] " in output
+    assert "devloop eval " in output
 
 
-def test_dispatch_sends_runs_and_replay_to_the_tools_app():
+def test_dispatch_sends_runs_replay_and_eval_to_the_tools_app():
     assert cli.dispatch(["runs"]) is cli.tools_app
     assert cli.dispatch(["replay", "2", "--speed", "1"]) is cli.tools_app
-    for argv in ([], ["fix it"], ["runs it"], ["--help"], ["-C", "repo", "runs"]):
+    assert cli.dispatch(["eval", "run", "--yes"]) is cli.tools_app
+    for argv in (
+        *([], ["fix it"], ["runs it"], ["--help"], ["-C", "repo", "runs"]),
+        *(["eval the code"], ["evaluate"], ["--yes", "eval"]),
+    ):
         assert cli.dispatch(argv) is cli.app
 
 
@@ -1441,3 +1452,377 @@ def test_replay_shows_the_trimming_of_the_run(repo, use_client):
     invoke("go", "-C", repo, "--no-trim")
     newest = transcript.list_runs(repo.resolve())[0].path
     assert load_transcript(newest).meta["options"]["trim"] is False
+
+
+# --- Evals --------------------------------------------------------------------
+
+SOLUTIONS = PROJECT / "evals" / "solutions"
+
+
+def command_line(args):
+    """The --agent-cmd for these arguments."""
+    if sys.platform == "win32":
+        return subprocess.list2cmdline(args)
+    return shlex.join(args)
+
+
+def eval_run(results, *args, input=None):
+    """Run devloop eval run, saving the results in the results folder."""
+    return invoke("eval", "run", "--results-dir", results, *args, input=input)
+
+
+def saved_run(results):
+    [path] = results.glob("*.json")
+    return path, load_run(path)
+
+
+def quick_run_task(calls, outcomes=()):
+    """A run_task that only records its calls, or raises the next outcome."""
+    outcomes = list(outcomes)
+
+    def run_task(task, *, repeat, variant, agent_cmd, timeout_s, keep_passed, out_dir):
+        calls.append((task.id, variant.name, repeat))
+        outcome = outcomes.pop(0) if outcomes else None
+        if outcome is not None:
+            raise outcome
+        return TaskResult(
+            task_id=task.id,
+            kind=task.kind,
+            difficulty=task.difficulty,
+            variant=variant.name,
+            repeat=repeat,
+            passed=True,
+            status="completed",
+            steps=2,
+            input_tokens=100,
+            output_tokens=10,
+            duration_s=1.5,
+        )
+
+    return run_task
+
+
+def test_eval_list():
+    result = invoke("eval", "list")
+    assert result.exit_code == 0, result.output
+    for task_id in (
+        "ask-price-parsing",
+        "feature-medium",
+        "fix-all",
+        "scope-discipline",
+    ):
+        assert task_id in result.output
+    assert "Make all the tests pass" in result.output
+
+
+def test_eval_without_a_command_shows_its_commands():
+    result = invoke("eval")
+    for command in ("run", "check-tasks", "compare", "list"):
+        assert command in result.output
+
+
+@needs_git
+def test_eval_check_tasks_for_one_task():
+    result = invoke("eval", "check-tasks", "--tasks", "fix-pagination")
+    assert result.exit_code == 0, result.output
+    assert "✓ fails: must_pass" in result.output
+    assert "✓ passes" in result.output
+    assert "The task fails untouched and passes with its reference" in result.output
+
+
+def test_eval_check_tasks_exits_1_for_a_task_that_misbehaves(monkeypatch):
+    def check_task(task, work_dir, *, baseline):
+        untouched = Grade(True, {"must_pass": True}, [])
+        reference = Grade(False, {"must_pass": False}, ["must_pass: it failed"])
+        return TaskCheck(task, untouched, reference)
+
+    monkeypatch.setattr(cli, "fixture_baseline", lambda fixture, folder: None)
+    monkeypatch.setattr(cli, "check_task", check_task)
+    result = invoke("eval", "check-tasks", "--tasks", "fix-pagination")
+    assert result.exit_code == 1
+    assert "✗ passes" in result.output
+    assert "✗ fails: must_pass" in result.output
+    assert "1 task does not behave:" in result.output
+    assert (
+        "fix-pagination: an untouched copy with an empty answer passes" in result.output
+    )
+    assert "fix-pagination: reference: must_pass: it failed" in result.output
+
+
+def test_eval_unknown_task_exits_2(tmp_path):
+    for args in (
+        ("check-tasks", "--tasks", "fix-pagination,nope"),
+        ("run", "--tasks", "nope", "--yes", "--results-dir", tmp_path),
+    ):
+        result = invoke("eval", *args)
+        assert result.exit_code == 2
+        assert (
+            "There is no task nope. The tasks are: ask-price-parsing," in result.output
+        )
+
+
+@needs_git
+def test_eval_run_with_a_fake_agent_writes_the_results(fake_agent, tmp_path):
+    results = tmp_path / "results"
+    command = fake_agent("--patch", SOLUTIONS / "fix-pagination.patch")
+    agent = command_line(command)
+    result = eval_run(
+        results,
+        "--agent-cmd",
+        agent,
+        "--tasks",
+        "fix-pagination",
+        "--yes",
+        "--label",
+        "smoke",
+    )
+    assert result.exit_code == 0, result.output
+    assert "Eval plan: 1 task × 1 variant × 1 repeat = 1 run" in result.output
+    assert (
+        "✓ [1/1] fix-pagination · default · 1 · 3 steps · 1,200 tokens · "
+        in result.output
+    )
+    path, run = saved_run(results)
+    assert path.name.endswith("_smoke.json") and ":" not in path.name
+    assert (
+        path.with_suffix(".md").read_text("utf-8").startswith("# devloop eval: smoke\n")
+    )
+    assert f"Results: {path}" in result.output
+    assert f"Summary: {path.with_suffix('.md')}" in result.output
+    assert (run.label, run.repeats, run.model, run.agent_cmd) == (
+        "smoke",
+        1,
+        "",
+        command,
+    )
+    assert [variant.name for variant in run.variants] == ["default"]
+    [only] = run.results
+    assert (only.task_id, only.passed, only.steps, only.total_tokens) == (
+        "fix-pagination",
+        True,
+        3,
+        1200,
+    )
+    assert (
+        only.transcript
+        == path.with_suffix("") / "fix-pagination_default_1" / "transcript.jsonl"
+    )
+    assert only.transcript.is_file()
+
+
+@needs_git
+def test_eval_run_stops_at_the_token_cap(fake_agent, tmp_path):
+    results = tmp_path / "results"
+    agent = command_line(fake_agent("--tokens", 700, 300))
+    result = eval_run(
+        results,
+        *("--agent-cmd", agent, "--tasks", "fix-pagination", "--repeats", 3),
+        *("--max-total-tokens", 1500, "--yes"),
+    )
+    assert result.exit_code == 0, result.output
+    _, run = saved_run(results)
+    assert [result.status for result in run.results] == [
+        "completed",
+        "completed",
+        "skipped",
+    ]
+    assert (
+        run.stopped == "the runs used 2,000 tokens, more than --max-total-tokens 1,500"
+    )
+    assert run.results[2].details == [f"skipped: {run.stopped}"]
+    assert "Stopped early: the runs used 2,000 tokens" in result.output
+    assert "1 run was skipped." in result.output
+    # The runs failed, which is a result, not an error.
+    assert "✗ [1/3] fix-pagination · default · 1" in result.output
+    assert "must_pass: tests/test_pagination.py::" in result.output
+
+
+def test_eval_runs_go_in_order_of_task_variant_and_repeat(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(cli, "run_task", quick_run_task(calls))
+    result = eval_run(
+        tmp_path,
+        *("--agent-cmd", "agent {repo}", "--tasks", "fix-pagination,ask-price-parsing"),
+        *(
+            "--variant",
+            "plain=",
+            "--variant",
+            "no-plan=--no-plan",
+            "--repeats",
+            2,
+            "--yes",
+        ),
+    )
+    assert result.exit_code == 0, result.output
+    assert "2 tasks × 2 variants × 2 repeats = 8 runs" in result.output
+    assert calls == [
+        (task, variant, repeat)
+        for task in ("fix-pagination", "ask-price-parsing")
+        for variant in ("plain", "no-plan")
+        for repeat in (1, 2)
+    ]
+    path, run = saved_run(tmp_path)
+    assert run.label == "plain-no-plan" and path.name.endswith("_plain-no-plan.json")
+    assert [variant.flags for variant in run.variants] == [[], ["--no-plan"]]
+    assert "Variant plain" in result.output and "Variant no-plan" in result.output
+    # A table for each variant, of 4 runs each.
+    assert path.with_suffix(".md").read_text("utf-8").count("**4/4 (100%)**") == 2
+
+
+def test_eval_run_needs_an_api_key_without_agent_cmd(tmp_path):
+    result = eval_run(tmp_path / "results", "--tasks", "fix-pagination", "--yes")
+    assert result.exit_code == 2
+    assert "Eval plan: 1 task × 1 variant × 1 repeat = 1 run" in result.output
+    assert "GEMINI_API_KEY is not set" in result.output
+    assert not (tmp_path / "results").exists()
+
+
+def test_eval_run_asks_before_it_starts(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(cli, "run_task", quick_run_task(calls))
+    args = ("--agent-cmd", "agent", "--tasks", "fix-pagination", "--repeats", 2)
+    refused = eval_run(tmp_path / "no", *args, input="n\n")
+    assert refused.exit_code == 1
+    assert "Start 2 agent runs? [y/N]" in refused.output
+    assert (calls, (tmp_path / "no").exists()) == ([], False)
+    accepted = eval_run(tmp_path / "yes", *args, input="y\n")
+    assert accepted.exit_code == 0, accepted.output
+    assert len(calls) == 2
+    monkeypatch.setattr(cli, "stdin_is_interactive", lambda: False)
+    no_terminal = eval_run(tmp_path / "none", *args)
+    assert no_terminal.exit_code == 2
+    assert "No terminal to ask whether to start. Pass --yes." in no_terminal.output
+
+
+@pytest.mark.parametrize(
+    "specs, error",
+    [
+        (
+            ["x=--no-plann"],
+            "Invalid --variant 'x=--no-plann': No such option: --no-plann",
+        ),
+        (["x=--max-steps 0"], "Invalid value for '--max-steps'"),
+        (["x=--help"], "with --help or --version, devloop exits at once"),
+        (["no plan=--no-plan"], "the name must start with a letter or digit"),
+        (["=--no-plan"], "it needs a name before the '='"),
+        (["x=--test-cmd 'pytest"], "No closing quotation"),
+        (["x=", "x=--no-plan"], "Each --variant needs a name of its own."),
+    ],
+)
+def test_eval_run_rejects_invalid_variants(tmp_path, specs, error):
+    variants = [arg for spec in specs for arg in ("--variant", spec)]
+    result = eval_run(tmp_path, "--tasks", "fix-pagination", "--yes", *variants)
+    assert result.exit_code == 2
+    assert error in result.output
+    assert "Eval plan" not in result.output
+
+
+def test_ctrl_c_stops_the_evals_and_saves_what_ran(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(
+        cli, "run_task", quick_run_task(calls, [None, KeyboardInterrupt()])
+    )
+    args = (
+        "--agent-cmd",
+        "agent",
+        "--tasks",
+        "fix-pagination",
+        "--repeats",
+        3,
+        "--yes",
+    )
+    result = eval_run(tmp_path, *args)
+    assert result.exit_code == 130
+    assert "Interrupted" in result.output
+    assert "Stopped early: interrupted. 2 runs were skipped." in result.output
+    _, run = saved_run(tmp_path)
+    assert [result.status for result in run.results] == [
+        "completed",
+        "skipped",
+        "skipped",
+    ]
+    assert (run.stopped, len(calls)) == ("interrupted", 2)
+
+
+def test_a_setup_error_stops_the_evals_with_exit_2(monkeypatch, tmp_path):
+    calls = []
+    error = SetupError("Could not run git, which the evals need")
+    monkeypatch.setattr(cli, "run_task", quick_run_task(calls, [error]))
+    args = (
+        "--agent-cmd",
+        "agent",
+        "--tasks",
+        "fix-pagination",
+        "--repeats",
+        2,
+        "--yes",
+    )
+    result = eval_run(tmp_path, *args)
+    assert result.exit_code == 2
+    assert (
+        "The evals cannot run: Could not run git, which the evals need" in result.output
+    )
+    _, run = saved_run(tmp_path)
+    assert [result.status for result in run.results] == ["skipped", "skipped"]
+
+
+def test_eval_run_cannot_save_its_results(monkeypatch, tmp_path):
+    calls = []
+    monkeypatch.setattr(cli, "run_task", quick_run_task(calls))
+    blocker = tmp_path / "file"
+    blocker.write_text("not a folder")
+    result = eval_run(
+        blocker / "results",
+        "--agent-cmd",
+        "agent",
+        "--tasks",
+        "fix-pagination",
+        "--yes",
+    )
+    assert result.exit_code == 2
+    assert "Could not save the results in " in result.output
+    assert calls == []
+
+
+def test_eval_compare(tmp_path):
+    def saved(name, passed, steps):
+        result = TaskResult(
+            task_id="fix-pagination",
+            kind="fix",
+            difficulty="easy",
+            variant="default",
+            repeat=1,
+            passed=passed,
+            status="completed",
+            steps=steps,
+            input_tokens=1000,
+        )
+        run = EvalRun(
+            started_at=datetime(2026, 12, 22, 9, 30).astimezone(),
+            label=name,
+            devloop_version="0.1.0",
+            git_commit="abc1234",
+            model="gemini-test",
+            variants=[Variant(name="default")],
+            repeats=1,
+            results=[result],
+        )
+        path = tmp_path / f"{name}.json"
+        path.write_text(run.model_dump_json(), encoding="utf-8")
+        return path
+
+    before, after = saved("before", False, 9), saved("after", True, 6)
+    result = invoke("eval", "compare", before, after)
+    assert result.exit_code == 0, result.output
+    assert "A: before, started 2026-12-22 09:30, commit abc1234" in result.output
+    row = next(line for line in result.output.splitlines() if "fix-pagination" in line)
+    assert row.split() == [
+        *("fix-pagination", "0/1", "(0%)", "→", "1/1", "(100%)", "(+100", "pp)"),
+        *("9", "→", "6", "(-3)", "1,000", "→", "1,000", "(0)"),
+    ]
+    markdown = invoke("eval", "compare", before, after, "--markdown")
+    assert markdown.exit_code == 0
+    assert markdown.output == compare(load_run(before), load_run(after))
+    missing = invoke("eval", "compare", before, tmp_path / "missing.json")
+    assert missing.exit_code == 2
+    assert "Could not read" in missing.output

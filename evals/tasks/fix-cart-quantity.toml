@@ -1,0 +1,11 @@
+id = "fix-cart-quantity"
+title = "Adding a product again forgets the earlier quantity"
+kind = "fix"
+difficulty = "easy"
+prompt = """\
+Adding a product that is already in the cart loses the quantity it had. If a \
+customer adds 2 mugs and then 1 more mug, the cart holds 1 mug instead of 3, \
+and the subtotal is too low. Please fix it."""
+
+[checks]
+must_pass = ["tests/test_cart.py::test_adding_same_product_accumulates_quantity"]

@@ -1,0 +1,19 @@
+id = "feature-small"
+title = "Remove products from the cart"
+kind = "feature"
+difficulty = "easy"
+prompt = """\
+Add a method remove(sku, quantity=None) to the Cart class in shopcart.cart. \
+sku is the SKU string of a product in the cart; products are \
+shopcart.catalog.Product objects, added with Cart.add. With quantity=None, \
+remove that product from the cart entirely. With a number, take away that \
+many of it; once none are left, the product is no longer in the cart, so \
+quantities() leaves it out. The method returns None. Raise KeyError if the \
+SKU is not in the cart, and ValueError if quantity is less than 1 or more \
+than the cart holds of that product; in both cases the cart must not change."""
+
+[checks]
+# The agent may add tests of its own for the new method; the hidden tests
+# decide whether it works.
+tests_unchanged = false
+hidden_tests = ["test_feature_small.py"]

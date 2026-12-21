@@ -1,0 +1,13 @@
+id = "fix-thousands-separator"
+title = "Prices with a thousands separator load wrong"
+kind = "fix"
+difficulty = "medium"
+# The failure shows in the catalog, but the bug is in money.py, which the
+# reference solution changes. The prompt only describes what the user sees.
+prompt = """\
+Loading a product catalog gives the wrong price when the price has a \
+thousands separator: a product listed at "$1,299.00" comes out costing $1.29. \
+Prices without a separator load fine. Please fix it."""
+
+[checks]
+must_pass = ["tests/test_catalog.py::test_load_catalog_with_thousands_separator"]

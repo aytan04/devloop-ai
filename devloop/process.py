@@ -53,6 +53,9 @@ _FORCED = {
 }
 
 _CHUNK_BYTES = 64 * 1024
+# The longest single wait for a command. On Windows, Ctrl+C is only noticed
+# between waits.
+_WAIT_SLICE_SECONDS = 0.25
 # How long a command may take to exit after SIGTERM before it is killed.
 _TERM_GRACE_SECONDS = 3.0
 # How long to wait for the rest of the output once the command has exited.
@@ -96,6 +99,7 @@ def run_command(
     max_output_bytes: int = 2_000_000,
     env: Mapping[str, str] | None = None,
     raw: bool = False,
+    keep_secrets: bool = False,
 ) -> ProcessResult:
     """Run a command and wait for it to finish, or stop it at the timeout.
 
@@ -106,6 +110,9 @@ def run_command(
 
     raw is for output that a program parses: it holds stdout alone, without the
     cleaning that makes output easier to read but can remove parts of it.
+
+    keep_secrets passes the secret variables on as well, for a command that
+    needs them, such as devloop itself when the evals run it.
     """
     if shell != isinstance(args, str):
         raise ValueError("use a command line with shell=True, else a list of arguments")
@@ -124,7 +131,7 @@ def run_command(
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if raw else subprocess.STDOUT,
             cwd=cwd,
-            env=_environment(env),
+            env=_environment(env, keep_secrets),
             shell=shell,
             **_own_process_group(),
         )
@@ -138,7 +145,7 @@ def run_command(
     try:
         reader.start()
         try:
-            proc.wait(timeout)
+            _wait(proc, timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
             _stop(proc)
@@ -165,11 +172,32 @@ def run_command(
     )
 
 
-def _environment(extra: Mapping[str, str] | None) -> dict[str, str]:
-    env = {name: value for name, value in os.environ.items() if not is_secret(name)}
+def _environment(extra: Mapping[str, str] | None, keep_secrets: bool) -> dict[str, str]:
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if keep_secrets or not is_secret(name)
+    }
     env.update(_FORCED)
     env.update(extra or {})
     return env
+
+
+def _wait(proc: subprocess.Popen, timeout: float) -> None:
+    """Wait like proc.wait(timeout), but in short waits.
+
+    On Windows, one long wait cannot be interrupted, so Ctrl+C would only be
+    noticed once the command had finished.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        remaining = max(deadline - time.monotonic(), 0)
+        try:
+            proc.wait(min(remaining, _WAIT_SLICE_SECONDS))
+            return
+        except subprocess.TimeoutExpired:
+            if remaining <= _WAIT_SLICE_SECONDS:
+                raise subprocess.TimeoutExpired(proc.args, timeout) from None
 
 
 def is_secret(name: str) -> bool:

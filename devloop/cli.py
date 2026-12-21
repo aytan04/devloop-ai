@@ -5,18 +5,22 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Annotated, Any
 
 import typer
+from pydantic import ValidationError
 from rich import box
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from typer.exceptions import TyperException
 
 from devloop import __version__
 from devloop.agent import PrepareMessages, run_agent
@@ -32,6 +36,26 @@ from devloop.contracts import (
     RunStatus,
 )
 from devloop.edit_tools import make_edit_tools
+from devloop.evals import RESULTS_DIR
+from devloop.evals.report import (
+    COMPARE_COLUMNS,
+    SUMMARY_COLUMNS,
+    EvalRun,
+    ReportError,
+    ResultFiles,
+    compare,
+    compare_rows,
+    devloop_commit,
+    format_duration,
+    load_run,
+    result_files,
+    save_run,
+    summary_rows,
+)
+from devloop.evals.runner import TaskResult, Variant, run_task, skipped_result
+from devloop.evals.selfcheck import TaskCheck, check_task, fixture_baseline
+from devloop.evals.tasks import Task, TaskError, load_tasks
+from devloop.evals.workdir import SetupError
 from devloop.fileutil import clip, count
 from devloop.gemini import GeminiClient
 from devloop.gitstate import GitStatus, git_status
@@ -75,6 +99,8 @@ _EXIT_CODES = {
 _SETUP_ERROR = 2
 _INTERRUPTED = 130
 
+DEFAULT_MODEL = "gemini-3.8-flash"
+
 _MAX_LISTED_FILES = 10
 _MAX_TASK_CHARS = 50
 # The longest pause between two events in a replay, in seconds.
@@ -95,15 +121,23 @@ More commands:
 
   devloop runs            List the runs saved in .agent/runs, newest first.
   devloop replay \\[RUN]    Show a saved run again, without calling the model.
+  devloop eval            Run the agent on the eval tasks and grade each run.
 
-Add --help after either one to see its options.
+Add --help after any of them to see its options.
 """
 
 # Local variables stay out of tracebacks, because they can hold the API key.
 app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
-# The commands that are not a task: "devloop runs" and "devloop replay". main
-# picks the app with dispatch.
+# The commands that are not a task: "devloop runs", "devloop replay" and
+# "devloop eval ...". main picks the app with dispatch.
 tools_app = typer.Typer(add_completion=False, pretty_exceptions_show_locals=False)
+eval_app = typer.Typer(
+    add_completion=False,
+    pretty_exceptions_show_locals=False,
+    no_args_is_help=True,
+    help="Run the agent on the eval tasks in evals/tasks, and grade each run.",
+)
+tools_app.add_typer(eval_app, name="eval")
 
 
 def make_client(model: str) -> LLMClient:
@@ -136,7 +170,7 @@ def run(
     ] = Path("."),
     model: Annotated[
         str, typer.Option("--model", envvar="DEVLOOP_MODEL", help="Gemini model.")
-    ] = "gemini-3.8-flash",
+    ] = DEFAULT_MODEL,
     max_steps: Annotated[
         int, typer.Option("--max-steps", min=1, max=100, help="Most model calls.")
     ] = 20,
@@ -792,16 +826,569 @@ def _one_line(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
+# --- Evals --------------------------------------------------------------------
+
+_EvalTasks = Annotated[
+    str | None,
+    typer.Option(
+        "--tasks",
+        metavar="ID,ID,...",
+        help="The ids of the tasks, separated by commas. Default: every task.",
+    ),
+]
+
+
+@eval_app.command("run")
+def eval_run_command(
+    tasks: _EvalTasks = None,
+    repeats: Annotated[
+        int,
+        typer.Option("--repeats", min=1, help="Runs of each task with each variant."),
+    ] = 1,
+    variant_specs: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--variant",
+            metavar="NAME=FLAGS",
+            help="A way to run devloop: a name and the options it gets, like "
+            "no-plan=--no-plan. Repeat it to compare variants. Default: one "
+            "variant, default, with no options.",
+        ),
+    ] = None,
+    label: Annotated[
+        str | None,
+        typer.Option(
+            "--label",
+            help="A name for the results files. Default: the variants' names.",
+        ),
+    ] = None,
+    max_total_tokens: Annotated[
+        int,
+        typer.Option(
+            "--max-total-tokens",
+            min=1,
+            help="Skip the runs that are left once the runs so far used more "
+            "tokens than this, input and output together.",
+        ),
+    ] = 2_000_000,
+    timeout_s: Annotated[
+        int,
+        typer.Option(
+            "--timeout-s",
+            min=1,
+            help="Stop a run of the agent after this many seconds. It fails.",
+        ),
+    ] = 600,
+    keep_all: Annotated[
+        bool,
+        typer.Option(
+            "--keep-all",
+            help="Keep the working copies of runs that passed too. Failed runs "
+            "always keep theirs.",
+        ),
+    ] = False,
+    agent_cmd: Annotated[
+        str | None,
+        typer.Option(
+            "--agent-cmd",
+            help="Run this command instead of devloop: {repo} stands for the "
+            "working copy and {prompt} for the task. To try the evals "
+            "without a model.",
+        ),
+    ] = None,
+    yes: Annotated[
+        bool, typer.Option("--yes", "-y", help="Start without asking.")
+    ] = False,
+    results_dir: Annotated[
+        Path,
+        typer.Option(
+            "--results-dir",
+            file_okay=False,
+            show_default="evals/results",
+            help="Where to save the results.",
+        ),
+    ] = RESULTS_DIR,
+) -> None:
+    """Run the agent on the eval tasks, and grade each run.
+
+    Each task runs with each variant --repeats times, one run after another,
+    each in a fresh copy of its fixture. The results are saved as JSON, with
+    a summary in Markdown next to it. Tasks that fail are results, not
+    errors: the exit code is 0 unless the evals could not run.
+    """
+    console = Console()
+    errors = Console(stderr=True)
+    selected = _eval_tasks(errors, tasks)
+    command = None if agent_cmd is None else _agent_command(errors, agent_cmd)
+    variants = _variants(errors, variant_specs or [], check_flags=command is None)
+    plan = [
+        (task, variant, repeat)
+        for task in selected
+        for variant in variants
+        for repeat in range(1, repeats + 1)
+    ]
+    model = os.environ.get("DEVLOOP_MODEL") or DEFAULT_MODEL
+    _print_eval_plan(
+        console,
+        selected,
+        variants,
+        repeats,
+        agent=f"command: {' '.join(command)}" if command else f"devloop, {model}",
+        limits=f"{timeout_s:,} s per run · {max_total_tokens:,} tokens in all",
+    )
+    if command is None and not os.environ.get("GEMINI_API_KEY"):
+        errors.print(Text(_MISSING_KEY.rstrip(), "red"))
+        raise typer.Exit(_SETUP_ERROR)
+    if not yes:
+        if not stdin_is_interactive():
+            message = "No terminal to ask whether to start. Pass --yes."
+            errors.print(Text(message, "red"))
+            raise typer.Exit(_SETUP_ERROR)
+        typer.confirm(f"Start {len(plan)} agent runs?", abort=True)
+
+    started = datetime.now().astimezone()
+    run = EvalRun(
+        started_at=started,
+        label=label or "-".join(variant.name for variant in variants),
+        devloop_version=__version__,
+        git_commit=devloop_commit(),
+        model="" if command else model,
+        agent_cmd=command,
+        variants=variants,
+        repeats=repeats,
+    )
+    files = result_files(results_dir, started, run.label)
+    # Saved before the first run too, so that a folder that cannot be written
+    # fails before any tokens are spent.
+    _save_eval_run(errors, run, files)
+    code = _run_evals(
+        console,
+        errors,
+        run,
+        plan,
+        files,
+        agent_cmd=command,
+        timeout_s=timeout_s,
+        keep_all=keep_all,
+        max_total_tokens=max_total_tokens,
+    )
+    _print_eval_summary(console, run, files)
+    raise typer.Exit(code)
+
+
+def _run_evals(
+    console: Console,
+    errors: Console,
+    run: EvalRun,
+    plan: list[tuple[Task, Variant, int]],
+    files: ResultFiles,
+    *,
+    agent_cmd: list[str] | None,
+    timeout_s: int,
+    keep_all: bool,
+    max_total_tokens: int,
+) -> int:
+    """Do the runs one by one, saving the results after each.
+
+    The runs left after a stop are skipped. Returns the exit code.
+    """
+    code = 0
+    tokens = 0
+    try:
+        for number, (task, variant, repeat) in enumerate(plan, start=1):
+            what = f"{task.id} · {variant.name} · {repeat}"
+            with _status(console, f"[{number}/{len(plan)}] Running {what}"):
+                result = run_task(
+                    task,
+                    repeat=repeat,
+                    variant=variant,
+                    agent_cmd=agent_cmd,
+                    timeout_s=timeout_s,
+                    keep_passed=keep_all,
+                    out_dir=files.folder,
+                )
+            run.results.append(result)
+            _print_eval_result(console, number, len(plan), result)
+            tokens += result.total_tokens
+            if tokens > max_total_tokens and number < len(plan):
+                run.stopped = (
+                    f"the runs used {tokens:,} tokens, more than "
+                    f"--max-total-tokens {max_total_tokens:,}"
+                )
+                break
+            _save_eval_run(errors, run, files)
+    except SetupError as exc:
+        message = f"The evals cannot run: {exc}"
+        errors.print(Text(clean_text(message), "red"), soft_wrap=True)
+        run.stopped = "the evals could not run"
+        code = _SETUP_ERROR
+    except KeyboardInterrupt:
+        errors.print("Interrupted")
+        run.stopped = "interrupted"
+        code = _INTERRUPTED
+    for task, variant, repeat in plan[len(run.results) :]:
+        reason = f"skipped: {run.stopped}"
+        run.results.append(skipped_result(task, variant, repeat, reason))
+    _save_eval_run(errors, run, files)
+    return code
+
+
+def _eval_tasks(errors: Console, ids: str | None) -> list[Task]:
+    """Every task, or those that --tasks names, in its order."""
+    try:
+        tasks = load_tasks()
+    except TaskError as exc:
+        errors.print(Text(clean_text(str(exc)), "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
+    if ids is None:
+        return tasks
+    by_id = {task.id: task for task in tasks}
+    parts = (part.strip() for part in ids.split(","))
+    wanted = list(dict.fromkeys(part for part in parts if part))
+    unknown = [task_id for task_id in wanted if task_id not in by_id]
+    if unknown or not wanted:
+        problem = "--tasks is empty."
+        if unknown:
+            there = "There is no task" if len(unknown) == 1 else "There are no tasks"
+            problem = f"{there} {', '.join(unknown)}."
+        message = f"{problem} The tasks are: {', '.join(by_id)}."
+        errors.print(Text(clean_text(message), "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR)
+    return [by_id[task_id] for task_id in wanted]
+
+
+def _variants(errors: Console, specs: list[str], *, check_flags: bool) -> list[Variant]:
+    """The variants from --variant NAME=FLAGS, or the one default variant."""
+    variants = []
+    for spec in specs:
+        name, _, flags = spec.partition("=")
+        try:
+            variant = Variant(name=name.strip(), flags=shlex.split(flags))
+        except ValueError as exc:  # pydantic's ValidationError is one too.
+            problem: str | None = _variant_problem(name.strip(), exc)
+        else:
+            problem = _devloop_flags_problem(variant.flags) if check_flags else None
+            variants.append(variant)
+        if problem:
+            message = f"Invalid --variant {spec!r}: {problem}"
+            errors.print(Text(clean_text(message), "red"), soft_wrap=True)
+            raise typer.Exit(_SETUP_ERROR)
+    names = [variant.name for variant in variants]
+    if len(set(names)) < len(names):
+        errors.print(Text("Each --variant needs a name of its own.", "red"))
+        raise typer.Exit(_SETUP_ERROR)
+    return variants or [Variant(name="default")]
+
+
+def _variant_problem(name: str, exc: ValueError) -> str:
+    if isinstance(exc, ValidationError):
+        return (
+            "the name must start with a letter or digit, and have only letters, "
+            "digits, '_', '.' and '-'"
+            if name
+            else "it needs a name before the '='"
+        )
+    return str(exc)  # From shlex, like "No closing quotation".
+
+
+def _devloop_flags_problem(flags: list[str]) -> str | None:
+    """Why devloop would reject these options, or None if it would take them."""
+    # Parsing them would print the help or the version.
+    if {"--help", "--version"} & set(flags):
+        return "with --help or --version, devloop exits at once"
+    command = typer.main.get_command(app)
+    try:
+        command.make_context("devloop", [*flags, "task"])
+    except TyperException as exc:  # Such as an unknown option or a bad value.
+        return exc.format_message()
+    except typer.Exit:
+        return "devloop would exit at once"
+    return None
+
+
+def _agent_command(errors: Console, text: str) -> list[str]:
+    try:
+        command = _split_command(text)
+    except ValueError as exc:
+        errors.print(Text(clean_text(f"Invalid --agent-cmd: {exc}"), "red"))
+        raise typer.Exit(_SETUP_ERROR) from None
+    if not command:
+        errors.print(Text("--agent-cmd is empty.", "red"))
+        raise typer.Exit(_SETUP_ERROR)
+    return command
+
+
+def _split_command(text: str) -> list[str]:
+    """Split a command line into arguments, as the shell here would.
+
+    On Windows, backslashes are kept, since paths are full of them, and the
+    quotes around an argument are removed.
+    """
+    if sys.platform != "win32":
+        return shlex.split(text)
+    return [_unquote(part) for part in shlex.split(text, posix=False)]
+
+
+def _unquote(part: str) -> str:
+    if len(part) > 1 and part[0] == part[-1] and part[0] in "\"'":
+        return part[1:-1]
+    return part
+
+
+def _print_eval_plan(
+    console: Console,
+    tasks: list[Task],
+    variants: list[Variant],
+    repeats: int,
+    *,
+    agent: str,
+    limits: str,
+) -> None:
+    runs = len(tasks) * len(variants) * repeats
+    shape = " × ".join(
+        [
+            count(len(tasks), "task", "tasks"),
+            count(len(variants), "variant", "variants"),
+            count(repeats, "repeat", "repeats"),
+        ]
+    )
+    described = ", ".join(
+        f"{variant.name} ({' '.join(variant.flags) or 'no flags'})"
+        for variant in variants
+    )
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style="bold", no_wrap=True)
+    table.add_column()
+    for name, value in (
+        ("Tasks", ", ".join(task.id for task in tasks)),
+        ("Variants", described),
+        ("Agent", agent),
+        ("Limits", limits),
+    ):
+        table.add_row(name, Text(clean_text(value)))
+    console.print(f"Eval plan: {shape} = {count(runs, 'run', 'runs')}")
+    console.print(table)
+
+
+def _print_eval_result(
+    console: Console, number: int, total: int, result: TaskResult
+) -> None:
+    """The line for a finished run, with why it failed if it did."""
+    parts = [
+        f"[{number}/{total}] {result.task_id}",
+        result.variant,
+        str(result.repeat),
+        count(result.steps, "step", "steps"),
+        f"{result.total_tokens:,} tokens",
+        format_duration(result.duration_s),
+    ]
+    line = Text("✓ " if result.passed else "✗ ", "green" if result.passed else "red")
+    line.append(clean_text(" · ".join(parts)))
+    if not result.passed and result.details:
+        line.append(f"  {clean_text(result.details[0])}", "dim")
+    console.print(line, soft_wrap=True)
+
+
+def _print_eval_summary(console: Console, run: EvalRun, files: ResultFiles) -> None:
+    for variant in run.variants:
+        results = [result for result in run.results if result.variant == variant.name]
+        console.print()
+        title = f"Variant {variant.name}"
+        console.print(_eval_table(SUMMARY_COLUMNS, *summary_rows(results), title))
+    if run.stopped:
+        skipped = sum(result.skipped for result in run.results)
+        runs = count(skipped, "run was", "runs were")
+        message = f"Stopped early: {run.stopped}. {runs} skipped."
+        console.print(Text(clean_text(message), "yellow"), soft_wrap=True)
+    console.print(Text(f"Results: {files.json}"), soft_wrap=True)
+    console.print(Text(f"Summary: {files.markdown}"), soft_wrap=True)
+
+
+def _eval_table(
+    columns: Iterable[str],
+    rows: list[list[str]],
+    totals: list[str],
+    title: str | None = None,
+) -> Table:
+    table = Table(box=box.SIMPLE_HEAD, title=title, title_justify="left")
+    first, *others = columns
+    # The task is never cut short: Rich narrows the other columns instead.
+    widest = max(len(row[0]) for row in [*rows, totals])
+    table.add_column(first, min_width=widest, no_wrap=True)
+    for column in others:
+        table.add_column(column, justify="right")
+    for row in rows:
+        table.add_row(*row)
+    table.add_section()
+    table.add_row(*totals, style="bold")
+    return table
+
+
+def _save_eval_run(errors: Console, run: EvalRun, files: ResultFiles) -> None:
+    try:
+        save_run(run, files)
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        message = f"Could not save the results in {files.json.parent}: {reason}."
+        errors.print(Text(clean_text(message), "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
+
+
+def _status(console: Console, message: str) -> AbstractContextManager[object]:
+    """A spinner with the message while a run goes on, in a terminal only."""
+    if not console.is_terminal:
+        return nullcontext()
+    return console.status(Text(clean_text(message)))
+
+
+@eval_app.command("check-tasks")
+def eval_check_tasks_command(tasks: _EvalTasks = None) -> None:
+    """Check the tasks without the agent or a model.
+
+    An untouched copy of the fixture, with an empty answer, must fail each
+    task, which shows that its checks notice when nothing was done. A copy
+    with the task's reference solution and answer must pass it. Exits with 1
+    if a task does not behave.
+    """
+    console = Console()
+    errors = Console(stderr=True)
+    selected = _eval_tasks(errors, tasks)
+    checked: list[TaskCheck] = []
+    try:
+        with tempfile.TemporaryDirectory(
+            prefix="devloop-eval-", ignore_cleanup_errors=True
+        ) as temp:
+            baselines: dict[Path, RunResult] = {}
+            for number, task in enumerate(selected, start=1):
+                fixture = task.files.fixture
+                progress = f"[{number}/{len(selected)}] Checking {task.id}"
+                with _status(console, progress):
+                    if fixture not in baselines:
+                        folder = Path(temp) / f"fixture-{len(baselines) + 1}"
+                        baselines[fixture] = fixture_baseline(fixture, folder)
+                    work, baseline = Path(temp) / task.id, baselines[fixture]
+                    checked.append(check_task(task, work, baseline=baseline))
+    except SetupError as exc:
+        message = f"The tasks cannot be checked: {exc}"
+        errors.print(Text(clean_text(message), "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
+    except KeyboardInterrupt:
+        errors.print("Interrupted")
+        raise typer.Exit(_INTERRUPTED) from None
+
+    table = Table(box=box.SIMPLE_HEAD)
+    for column in ("Task", "Kind", "Untouched, empty answer", "Reference solution"):
+        table.add_column(column, no_wrap=column != "Reference solution")
+    for result in checked:
+        table.add_row(
+            result.task.id,
+            result.task.kind,
+            _check_cell(result.untouched.passed, result.untouched.checks, want=False),
+            _check_cell(result.reference.passed, result.reference.checks, want=True),
+        )
+    console.print(table)
+    bad = [result for result in checked if not result.ok]
+    if not bad:
+        message = (
+            f"All {len(checked)} tasks fail untouched and pass with their "
+            "reference solution."
+            if len(checked) > 1
+            else "The task fails untouched and passes with its reference solution."
+        )
+        console.print(Text(message, "green"))
+        return
+    misbehaving = count(len(bad), "task does", "tasks do")
+    console.print(Text(f"{misbehaving} not behave:", "red"))
+    for result in bad:
+        for problem in result.problems:
+            line = clean_text(f"  {result.task.id}: {problem}")
+            console.print(Text(line), soft_wrap=True)
+    raise typer.Exit(1)
+
+
+def _check_cell(passed: bool, checks: Mapping[str, bool], *, want: bool) -> Text:
+    """✓ if the copy graded as it should, with the checks that failed."""
+    failed = [name for name, ok in checks.items() if not ok]
+    text = "passes" if passed else f"fails: {', '.join(failed)}"
+    good = passed == want
+    return Text(("✓ " if good else "✗ ") + text, "green" if good else "red")
+
+
+@eval_app.command("compare")
+def eval_compare_command(
+    first: Annotated[
+        Path,
+        typer.Argument(
+            metavar="A.json", dir_okay=False, help="Results of devloop eval run."
+        ),
+    ],
+    second: Annotated[
+        Path,
+        typer.Argument(
+            metavar="B.json", dir_okay=False, help="Results to compare with A."
+        ),
+    ],
+    markdown: Annotated[
+        bool,
+        typer.Option("--markdown", help="Print the table in Markdown, to paste."),
+    ] = False,
+) -> None:
+    """Compare the pass rate, steps and tokens of two eval runs, task by task."""
+    console = Console()
+    errors = Console(stderr=True)
+    try:
+        a, b = load_run(first), load_run(second)
+    except ReportError as exc:
+        errors.print(Text(clean_text(str(exc)), "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
+    if markdown:
+        console.print(Text(compare(a, b)), soft_wrap=True, end="")
+        return
+    for name, run in (("A", a), ("B", b)):
+        started = run.started_at.strftime("%Y-%m-%d %H:%M")
+        line = f"{name}: {run.label}, started {started}, commit {run.git_commit}"
+        console.print(Text(clean_text(line)), soft_wrap=True)
+    # The Markdown table has a column for each number, too many for a terminal.
+    # Here each column holds "A → B (B minus A)".
+    rows, totals = compare_rows(a, b)
+    names = [name.removesuffix(" A") for name in COMPARE_COLUMNS[1::3]]
+    columns = [COMPARE_COLUMNS[0], *names]
+    console.print(
+        _eval_table(columns, [_compact(row) for row in rows], _compact(totals))
+    )
+    console.print(Text("A → B (B minus A). Steps and tokens are medians.", "dim"))
+
+
+def _compact(row: list[str]) -> list[str]:
+    """A row of the comparison with each A, B and Δ in one cell."""
+    task, *cells = row
+    triples = zip(cells[0::3], cells[1::3], cells[2::3], strict=True)
+    return [task, *(f"{a} → {b} ({delta})" for a, b, delta in triples)]
+
+
+@eval_app.command("list")
+def eval_list_command() -> None:
+    """List the eval tasks."""
+    tasks = _eval_tasks(Console(stderr=True), None)
+    table = Table(box=box.SIMPLE_HEAD)
+    for column in ("Task", "Kind", "Difficulty"):
+        table.add_column(column, no_wrap=True)
+    table.add_column("Title")
+    for task in tasks:
+        table.add_row(task.id, task.kind, task.difficulty, task.title)
+    Console().print(table)
+
+
 # --- Entry point --------------------------------------------------------------
 
 
 def dispatch(argv: Sequence[str]) -> typer.Typer:
     """Return the app for the arguments after the program name.
 
-    tools_app runs "devloop runs" and "devloop replay", and app everything
-    else, so devloop "<task>" works as it always did.
+    tools_app runs "devloop runs", "devloop replay" and "devloop eval ...",
+    and app everything else, so devloop "<task>" works as it always did.
     """
-    return tools_app if list(argv[:1]) in (["runs"], ["replay"]) else app
+    return tools_app if list(argv[:1]) in (["runs"], ["replay"], ["eval"]) else app
 
 
 def main() -> None:

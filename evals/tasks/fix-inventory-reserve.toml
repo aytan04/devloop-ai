@@ -1,0 +1,12 @@
+id = "fix-inventory-reserve"
+title = "A refused reservation still takes stock"
+kind = "fix"
+difficulty = "medium"
+prompt = """\
+When an order can't be reserved because one of its items is out of stock, \
+the reservation is refused, as it should be, but the stock of other items in \
+the same order has still gone down. A refused reservation must leave every \
+stock level as it was. Please fix it."""
+
+[checks]
+must_pass = ["tests/test_inventory.py::test_failed_reservation_leaves_stock_unchanged"]
