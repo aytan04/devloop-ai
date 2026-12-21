@@ -1,0 +1,3 @@
+# git apply needs the reference solutions exactly as they were written, with
+# LF line endings, so they are never converted on checkout.
+evals/solutions/*.patch -text

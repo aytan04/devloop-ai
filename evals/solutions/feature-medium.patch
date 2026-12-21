@@ -1,0 +1,52 @@
+diff --git a/shopcart/catalog.py b/shopcart/catalog.py
+index 63fb52e..2a5a968 100644
+--- a/shopcart/catalog.py
++++ b/shopcart/catalog.py
+@@ -7,6 +7,10 @@ from dataclasses import dataclass
+ from shopcart.money import parse_price
+ 
+ 
++class CatalogError(ValueError):
++    """The catalog CSV is invalid. The message says where and why."""
++
++
+ @dataclass(frozen=True)
+ class Product:
+     sku: str
+@@ -14,10 +18,31 @@ class Product:
+     price_cents: int
+ 
+ 
++COLUMNS = ("sku", "name", "price")
++
++
+ def load_catalog(csv_text: str) -> dict[str, Product]:
+-    """Build a SKU -> Product mapping from CSV with sku,name,price columns."""
++    """Build a SKU -> Product mapping from CSV with sku,name,price columns.
++
++    Raises CatalogError if a column is missing, or a row has no SKU, a SKU
++    that came before, or a price that cannot be parsed.
++    """
+     rows = csv.DictReader(io.StringIO(csv_text))
+-    return {
+-        row["sku"]: Product(row["sku"], row["name"], parse_price(row["price"]))
+-        for row in rows
+-    }
++    header = rows.fieldnames or []
++    missing = [column for column in COLUMNS if column not in header]
++    if missing:
++        raise CatalogError(f"missing columns: {', '.join(missing)}")
++    catalog: dict[str, Product] = {}
++    for row in rows:
++        line = rows.line_num
++        sku = row["sku"]
++        if not sku:
++            raise CatalogError(f"line {line}: the sku is empty")
++        if sku in catalog:
++            raise CatalogError(f"line {line}: sku {sku!r} appears a second time")
++        try:
++            price = parse_price(row["price"] or "")
++        except ValueError:
++            raise CatalogError(f"line {line}: invalid price {row['price']!r}") from None
++        catalog[sku] = Product(sku, row["name"], price)
++    return catalog

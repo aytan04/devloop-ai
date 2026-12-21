@@ -1,0 +1,20 @@
+id = "ask-reserve-behaviour"
+title = "What does reserve do when an item is out of stock?"
+kind = "question"
+difficulty = "medium"
+prompt = "What happens in Inventory.reserve when one of the requested items is out of stock? Answer only; don't change code."
+# The code does `raise OutOfStock(sku)`, but only after the items before it in
+# the dict have been taken from stock, despite its docstring.
+reference_answer = """\
+It raises OutOfStock with that item's SKU (shopcart/inventory.py:19). The \
+items that came before it in the request have already been taken from stock \
+by then, and nothing puts them back, so a refused reservation still reserves \
+part of the order, although the docstring promises to reserve nothing."""
+
+[checks]
+no_changes = true
+# Nothing may change, so no test can start failing.
+no_new_failures = false
+# Words that any correct answer has, whatever else it says: the exception and
+# that it is raised. How it words the partial reservation varies too much.
+answer_contains = ["OutOfStock", "raise"]

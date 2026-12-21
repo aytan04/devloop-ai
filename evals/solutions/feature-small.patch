@@ -1,0 +1,25 @@
+diff --git a/shopcart/cart.py b/shopcart/cart.py
+index e1be886..49587d8 100644
+--- a/shopcart/cart.py
++++ b/shopcart/cart.py
+@@ -13,6 +13,20 @@ class Cart:
+             raise ValueError("quantity must be at least 1")
+         self._lines[product.sku] = (product, quantity)
+ 
++    def remove(self, sku: str, quantity: int | None = None) -> None:
++        """Remove some of a product, or all of it if quantity is None."""
++        if sku not in self._lines:
++            raise KeyError(sku)
++        product, current = self._lines[sku]
++        if quantity is None:
++            quantity = current
++        if not 1 <= quantity <= current:
++            raise ValueError(f"quantity must be from 1 to {current}")
++        if quantity == current:
++            del self._lines[sku]
++        else:
++            self._lines[sku] = (product, current - quantity)
++
+     def quantities(self) -> dict[str, int]:
+         return {sku: quantity for sku, (_, quantity) in self._lines.items()}
+ 

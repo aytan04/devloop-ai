@@ -1,0 +1,11 @@
+id = "fix-pagination"
+title = "Listings drop the last, partly filled page"
+kind = "fix"
+difficulty = "easy"
+prompt = """\
+Customers can't reach the last products in our listings. With 21 products \
+shown 10 per page, the shop says there are only 2 pages, so the 21st product \
+never shows up. Please fix it."""
+
+[checks]
+must_pass = ["tests/test_pagination.py::test_page_count_includes_partial_last_page"]

@@ -1,0 +1,14 @@
+id = "ask-price-parsing"
+title = "Which function parses prices?"
+kind = "question"
+difficulty = "easy"
+prompt = "Which function turns a price string into a number, and in which file is it?"
+reference_answer = """\
+parse_price, in shopcart/money.py:4. It turns a price string such as \
+"$19.99" into an integer number of cents."""
+
+[checks]
+no_changes = true
+# Nothing may change, so no test can start failing.
+no_new_failures = false
+answer_contains = ["parse_price", "money.py"]
