@@ -37,6 +37,7 @@ from devloop.contracts import (
 )
 from devloop.edit_tools import make_edit_tools
 from devloop.evals import RESULTS_DIR
+from devloop.evals.analyze import analysis_path, analysis_report, analyze_eval
 from devloop.evals.report import (
     COMPARE_COLUMNS,
     SUMMARY_COLUMNS,
@@ -1357,6 +1358,57 @@ def eval_compare_command(
         _eval_table(columns, [_compact(row) for row in rows], _compact(totals))
     )
     console.print(Text("A → B (B minus A). Steps and tokens are medians.", "dim"))
+
+
+@eval_app.command("analyze")
+def eval_analyze_command(
+    results: Annotated[
+        Path,
+        typer.Argument(
+            metavar="RESULTS.json", dir_okay=False, help="Results of devloop eval run."
+        ),
+    ],
+    all_runs: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help="Also list passed runs that took more than twice the median "
+            "steps of their task.",
+        ),
+    ] = False,
+) -> None:
+    """Say why each run failed, from the results and the saved transcripts.
+
+    Prints the analysis and saves it next to the results, as
+    RESULTS.analysis.md. No model is called.
+    """
+    console = Console()
+    errors = Console(stderr=True)
+    try:
+        run = load_run(results)
+    except ReportError as exc:
+        errors.print(Text(clean_text(str(exc)), "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
+    try:
+        tasks = {task.id: task for task in load_tasks()}
+    except TaskError as exc:
+        message = (
+            f"Could not read the tasks, so the signals that need them are left "
+            f"out: {exc}"
+        )
+        errors.print(Text(clean_text(message), "yellow"), soft_wrap=True)
+        tasks = {}
+    diagnoses = analyze_eval(run, results, tasks=tasks)
+    report = analysis_report(run, diagnoses, results_path=results, show_slow=all_runs)
+    console.print(Text(clean_text(report)), soft_wrap=True, end="")
+    path = analysis_path(results)
+    try:
+        path.write_text(report, encoding="utf-8")
+    except OSError as exc:
+        reason = exc.strerror or type(exc).__name__
+        errors.print(Text(f"Could not save {path}: {reason}", "red"), soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR) from None
+    console.print(Text(f"\nSaved {path}", "dim"), soft_wrap=True)
 
 
 def _compact(row: list[str]) -> list[str]:
