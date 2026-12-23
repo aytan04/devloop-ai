@@ -197,7 +197,7 @@ def test_stop_options_are_passed_to_the_agent(repo, use_client, monkeypatch):
     assert invoke("go", "-C", repo, *custom).exit_code == 0
 
     default, custom = calls
-    assert (default["max_tokens_total"], default["wrap_up"]) == (300_000, True)
+    assert (default["max_tokens_total"], default["wrap_up"]) == (350_000, True)
     assert (custom["max_tokens_total"], custom["wrap_up"]) == (12_345, False)
     # should_stop is a method of the run's StopPolicy.
     assert default["should_stop"].__self__.repeat_limit == 3

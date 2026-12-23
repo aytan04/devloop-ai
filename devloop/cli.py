@@ -182,7 +182,7 @@ def run(
             min=10_000,
             help="Most tokens for the whole run, input and output together.",
         ),
-    ] = 300_000,
+    ] = 350_000,
     yes: Annotated[
         bool,
         typer.Option("--yes", "-y", help="Approve changes and commands without asking."),
