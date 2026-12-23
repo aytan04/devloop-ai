@@ -60,6 +60,7 @@ from devloop.evals.workdir import SetupError
 from devloop.fileutil import clip, count
 from devloop.gemini import GeminiClient
 from devloop.gitstate import GitStatus, git_status
+from devloop.nudge import nudge_tools
 from devloop.plan import (
     PlanState,
     RecordingRunner,
@@ -208,6 +209,14 @@ def run(
             "--no-plan", help="Let the agent change files without making a plan."
         ),
     ] = False,
+    no_nudge: Annotated[
+        bool,
+        typer.Option(
+            "--no-nudge",
+            help="Do not remind the agent to write its change when it explores "
+            "for long after planning.",
+        ),
+    ] = False,
     no_wrap_up: Annotated[
         bool,
         typer.Option(
@@ -329,6 +338,7 @@ def run(
                 "options": {
                     "auto_approve": yes,
                     "plan": not no_plan,
+                    "nudge": not no_nudge,
                     "test_command": config.test_command,
                     "repo_map_tokens": budget,
                     "repo_map": _repo_map_info(repo_map),
@@ -373,6 +383,8 @@ def run(
         tools = track_tools(tools, state, policy)
     else:
         tools = guard_tools([*tools, make_plan_tool(state)], state, policy)
+        if not no_nudge:
+            tools = nudge_tools(tools, state)
 
     trimmer = (
         None
@@ -421,6 +433,7 @@ def run(
             prepare_messages=keep_all
             if trimmer is None
             else _reporting(trimmer, renderer),
+            changed_files=lambda: _changed_files(workspace.root, before, state),
         )
         _print_outcome(console, workspace.root, before, approver, state)
     except KeyboardInterrupt:
@@ -571,12 +584,35 @@ def _print_outcome(
     _print_changes(console, root, before, after)
 
 
-def _print_changes(
-    console: Console, root: Path, before: GitStatus, after: GitStatus
-) -> None:
+def _changed_files(root: Path, before: GitStatus | None, state: PlanState) -> list[str]:
+    """The files this run changed so far, for the summary.
+
+    git tells, unless it cannot or misses some: files that had changes before
+    the run, or that are in commits made during it. Then the files that edits
+    succeeded on are added.
+    """
+    after = git_status(root) if before is not None else None
+    if before is None or after is None:
+        return sorted(state.edited_paths)
+    changed, new = _new_changes(before, after)
+    paths = {*changed, *new}
+    if before.dirty or after.head != before.head:
+        paths |= state.edited_paths
+    return sorted(paths)
+
+
+def _new_changes(before: GitStatus, after: GitStatus) -> tuple[list[str], list[str]]:
+    """The changed and the new files that had no changes before."""
     old = {*before.changed, *before.untracked}
     changed = [path for path in after.changed if path not in old]
     new = [path for path in after.untracked if path not in old]
+    return changed, new
+
+
+def _print_changes(
+    console: Console, root: Path, before: GitStatus, after: GitStatus
+) -> None:
+    changed, new = _new_changes(before, after)
     committed = after.head != before.head
     if committed:
         # Committed changes are no longer in the status.

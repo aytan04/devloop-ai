@@ -1,6 +1,7 @@
 """The agent loop: call the model, run the tools it asks for, repeat."""
 
-from collections.abc import Callable, Iterable
+import re
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Generic, TypeVar
 
@@ -34,6 +35,16 @@ _WRAP_UP = (
     "Do not call any tools. Reply now with a short summary using exactly these "
     "headings: **Problem**, **Changes** (files and one line each), **Tests** (the "
     "last result), **What's left** (or 'Nothing')."
+)
+
+# The most changed files named in the wrap-up prompt.
+_MAX_LISTED_CHANGES = 30
+_NO_CHANGES = "No files were changed."
+# A heading like **Changes:**, **Changes**:, Changes: or a line ## Changes.
+_CHANGES_HEADING = re.compile(
+    r"^[ \t]*(?:#+[ \t]*\**changes(?::\**|\**:?)(?=[ \t]*$)"
+    r"|\**[ \t]*changes[ \t]*(?::\**|\*+:?))[ \t]*",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 InputT = TypeVar("InputT", bound=BaseModel)
@@ -109,6 +120,7 @@ def run_agent(
     wrap_up: bool = True,
     max_tokens_total: int | None = None,
     prepare_messages: PrepareMessages = lambda messages, system: messages,
+    changed_files: Callable[[], Sequence[str]] | None = None,
 ) -> AgentResult:
     """Work on the task until the model stops, or the run is stopped.
 
@@ -121,6 +133,9 @@ def run_agent(
     When a run is stopped and wrap_up is true, the model is asked for a summary
     in one more call, without tools. That call is not a step, tool calls in its
     reply are never run, and if it fails the run ends without a summary.
+    changed_files, if given, returns the files the run changed: the wrap-up
+    prompt names them, and if there are none, the summary says so in its
+    Changes section, whatever the model claims.
 
     Every request, the wrap-up call's too, sends prepare_messages(history,
     system) instead of the history itself, for example to shorten old tool
@@ -168,8 +183,12 @@ def run_agent(
         if wrap_up:
             # Stops only happen between steps, after the tool results of the
             # last one, so this message cannot leave tool calls unanswered.
+            changed = None if changed_files is None else tuple(changed_files())
+            facts = "" if changed is None else _changes_fact(changed)
             prompt = UserMessage(
-                content=" ".join(filter(None, ["STOP.", decision.reason, _WRAP_UP]))
+                content=" ".join(
+                    filter(None, ["STOP.", decision.reason, _WRAP_UP, facts])
+                )
             )
             request = LLMRequest(
                 system=system,
@@ -185,6 +204,8 @@ def run_agent(
                 usage = _add(usage, response.usage)
                 on_event(ModelReplied(step=steps + 1, response=response))
                 summary = response.message.content
+                if changed == ():
+                    summary = say_no_changes(summary)
         return finish(decision.status, steps, reason=decision.reason, summary=summary)
 
     on_event(RunStarted(task=task))
@@ -225,6 +246,34 @@ def run_agent(
 
     limit = StopDecision("step_limit", f"Reached the limit of {max_steps} steps.")
     return stop(limit, max_steps)
+
+
+def _changes_fact(paths: Sequence[str]) -> str:
+    names = [" ".join(path.split()) for path in paths[:_MAX_LISTED_CHANGES]]
+    if len(paths) > _MAX_LISTED_CHANGES:
+        names.append(f"and {len(paths) - _MAX_LISTED_CHANGES} more")
+    listed = ", ".join(names) or "none"
+    return (
+        f"Files actually changed in this run: {listed}. Only report these as changes."
+    )
+
+
+def say_no_changes(summary: str) -> str:
+    """Return the summary with "No files were changed." first in its Changes section.
+
+    Without such a section, the sentence goes first. An empty summary stays empty.
+    """
+    if not summary.strip():
+        return summary
+    match = _CHANGES_HEADING.search(summary)
+    if match is None:
+        return f"{_NO_CHANGES}\n\n{summary}"
+    heading, rest = summary[: match.end()].rstrip(" \t"), summary[match.end() :]
+    if rest.split("\n", 1)[0].strip():
+        return f"{heading} {_NO_CHANGES} {rest}"
+    # A heading on a line of its own, like ## Changes, keeps it that way.
+    separator = "\n" if heading.lstrip().startswith("#") else " "
+    return f"{heading}{separator}{_NO_CHANGES}{rest}"
 
 
 def _over_budget(usage: Usage, budget: int | None) -> StopDecision | None:

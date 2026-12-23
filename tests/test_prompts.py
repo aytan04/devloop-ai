@@ -101,7 +101,7 @@ def test_without_a_plan():
     prompt = build_system_prompt(replace(LINUX, plan=False))
     assert "update_plan" not in prompt
     assert "no plan needed" not in prompt
-    assert "5. For questions that need no changes, answer directly." in prompt
+    assert "7. For questions that need no changes, answer directly." in prompt
 
 
 TRIM_NOTE = (
@@ -111,10 +111,10 @@ TRIM_NOTE = (
 
 
 def test_trimming_is_mentioned_only_when_it_is_on():
-    assert f"7. {TRIM_NOTE}\n8. For questions" in build_system_prompt(LINUX)
+    assert f"9. {TRIM_NOTE}\n10. For questions" in build_system_prompt(LINUX)
     prompt = build_system_prompt(replace(LINUX, trims_context=False))
     assert "shortened" not in prompt
-    assert "7. For questions that need no changes" in prompt
+    assert "9. For questions that need no changes" in prompt
 
 
 @pytest.mark.parametrize("ctx", [LINUX, replace(LINUX, plan=False)])
@@ -194,3 +194,26 @@ def test_detect(tmp_path):
 def test_default_prompt_is_built_the_same_way():
     assert DEFAULT_SYSTEM_PROMPT.startswith("## Role\n")
     assert "update_plan" in DEFAULT_SYSTEM_PROMPT
+
+
+ACT_SOONER = (
+    "Write the change once you know where it goes, and verify it with run_tests, "
+    "not throwaway experiments"
+)
+NO_SCRATCH = "Never put experiments or scratch code in existing test files"
+
+
+@pytest.mark.parametrize("ctx", [LINUX, replace(LINUX, plan=False)])
+def test_the_agent_is_told_to_write_the_change_and_keep_tests_clean(ctx):
+    prompt = build_system_prompt(ctx)
+    how_to_work = prompt.split("## How to work\n")[1].split("\n## ")[0]
+    assert ACT_SOONER in how_to_work and NO_SCRATCH in how_to_work
+    assert "Leave tests that failed before you started alone" in how_to_work
+
+
+def test_the_new_advice_is_short():
+    prompt = build_system_prompt(LINUX)
+    lines = prompt.splitlines()
+    advice = [line for line in lines if ACT_SOONER in line or NO_SCRATCH in line]
+    assert len(advice) == 2
+    assert sum(len(line.split()) - 1 for line in advice) <= 62

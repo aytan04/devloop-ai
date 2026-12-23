@@ -9,6 +9,7 @@ devloop eval list                      # the tasks
 devloop eval check-tasks               # check the tasks themselves, without a model
 devloop eval run --repeats 3           # needs GEMINI_API_KEY
 devloop eval run --variant default= --variant no-plan=--no-plan
+devloop eval run --variant default= --variant no-nudge=--no-nudge  # measure the nudge
 devloop eval compare A.json B.json     # two results files, task by task
 devloop eval analyze RESULTS.json      # why runs failed, saved as RESULTS.analysis.md
 devloop eval analyze RESULTS.json --all  # also passes that took twice the steps
