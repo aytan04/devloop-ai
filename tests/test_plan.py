@@ -498,3 +498,12 @@ def test_agent_must_plan_and_replan(tmp_path):
     assert HINT not in outcomes[8].content
     assert file.read_text() == original.replace(buggy, right)
     assert state.replans == 1
+
+
+def test_edited_paths_are_kept_as_git_shows_them():
+    state = PlanState()
+    for path in ("./a.py", "sub\\b.py", "sub//c.py", "a.py", ""):
+        state.record_edit(path)
+    state.record_edit()
+    assert state.edited_paths == {"a.py", "sub/b.py", "sub/c.py"}
+    assert state.edits_since_plan == 6

@@ -1,7 +1,7 @@
 import pytest
 from pydantic import BaseModel, TypeAdapter
 
-from devloop.agent import StopDecision, Tool, ToolError, run_agent
+from devloop.agent import StopDecision, Tool, ToolError, run_agent, say_no_changes
 from devloop.context import ContextTrimmer
 from devloop.contracts import (
     AssistantMessage,
@@ -537,3 +537,111 @@ def test_an_error_in_prepare_messages_aborts_the_run():
             max_steps=1,
             prepare_messages=broken_at_wrap_up,
         )
+
+
+# --- What the summary says about changed files -------------------------------
+
+CLAIMS_CHANGES = reply(
+    text="**Problem:** x\n\n**Changes:**\n- a.py: fixed it\n\n**Tests:** 1 passed"
+)
+
+
+def stopped_run(summary, changed):
+    """A run stopped at its step limit, with changed_files giving changed."""
+    asked = []
+
+    def changed_files():
+        asked.append(True)
+        return changed
+
+    client = FakeLLMClient([reply(call("1", path="a.py")), summary])
+    result = run_agent(
+        client, "go", tools=[READ], max_steps=1, changed_files=changed_files
+    )
+    return result, client.requests[-1].messages[-1].content, asked
+
+
+def test_the_wrap_up_prompt_names_the_files_that_really_changed():
+    result, prompt, asked = stopped_run(SUMMARY, ["a.py", "src/b.py"])
+    assert prompt == (
+        wrap_up_prompt("Reached the limit of 1 steps.").content
+        + " Files actually changed in this run: a.py, src/b.py. Only report these "
+        "as changes."
+    )
+    assert asked == [True]
+    assert result.summary == SUMMARY.message.content
+
+
+def test_a_run_without_changes_says_so_whatever_the_model_claims():
+    events = []
+    client = FakeLLMClient([reply(call("1", path="a.py")), CLAIMS_CHANGES])
+    result = run_agent(
+        client,
+        "go",
+        tools=[READ],
+        max_steps=1,
+        on_event=events.append,
+        changed_files=lambda: [],
+    )
+    prompt = client.requests[-1].messages[-1].content
+    assert prompt.endswith(
+        "Files actually changed in this run: none. Only report these as changes."
+    )
+    assert result.summary == (
+        "**Problem:** x\n\n**Changes:** No files were changed.\n- a.py: fixed it"
+        "\n\n**Tests:** 1 passed"
+    )
+    assert events[-1].summary == result.summary
+    # The history keeps what the model really said.
+    assert result.messages[-1] == CLAIMS_CHANGES.message
+
+
+def test_an_empty_wrap_up_reply_stays_empty():
+    result, _, _ = stopped_run(reply(text=""), [])
+    assert result.summary == ""
+
+
+def test_long_lists_of_changes_are_cut_and_names_kept_on_one_line():
+    paths = [f"f{n}.py" for n in range(35)]
+    _, prompt, _ = stopped_run(SUMMARY, ["two\nlines.py", *paths])
+    assert "two lines.py, f0.py," in prompt
+    assert "f28.py, and 6 more." in prompt and "f29.py" not in prompt
+
+
+def test_without_changed_files_the_wrap_up_is_as_before():
+    client = FakeLLMClient([reply(call("1", path="a.py")), CLAIMS_CHANGES])
+    result = run_agent(client, "go", tools=[READ], max_steps=1)
+    reason = "Reached the limit of 1 steps."
+    assert client.requests[-1].messages[-1] == wrap_up_prompt(reason)
+    assert result.summary == CLAIMS_CHANGES.message.content
+
+
+def test_changed_files_is_not_asked_when_the_model_finishes_by_itself():
+    def changed_files():
+        raise AssertionError("not needed")
+
+    client = FakeLLMClient([reply(text="**Changes:** a.py")])
+    result = run_agent(client, "go", changed_files=changed_files)
+    assert result.summary == "**Changes:** a.py"
+
+
+@pytest.mark.parametrize(
+    ("summary", "expected"),
+    [
+        ("**Changes:** None", "**Changes:** No files were changed. None"),
+        ("**Changes**: a.py", "**Changes**: No files were changed. a.py"),
+        ("**Changes** a.py", "**Changes** No files were changed. a.py"),
+        ("Changes: a.py", "Changes: No files were changed. a.py"),
+        ("**Changes:**\n- a.py", "**Changes:** No files were changed.\n- a.py"),
+        ("## Changes\n- a.py", "## Changes\nNo files were changed.\n- a.py"),
+        ("### **Changes:**\n- a", "### **Changes:**\nNo files were changed.\n- a"),
+        ("x\n**changes:** a.py", "x\n**changes:** No files were changed. a.py"),
+        # Not a heading: the sentence goes first.
+        ("Changes were planned.", "No files were changed.\n\nChanges were planned."),
+        ("## Changes made", "No files were changed.\n\n## Changes made"),
+        ("Fixed a.py.", "No files were changed.\n\nFixed a.py."),
+        ("  \n", "  \n"),
+    ],
+)
+def test_say_no_changes(summary, expected):
+    assert say_no_changes(summary) == expected
