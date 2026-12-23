@@ -4,9 +4,9 @@ The same wrappers record edits and test runs for the stop rules of a run.
 """
 
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -17,8 +17,8 @@ from devloop.stop import StopPolicy
 
 PLAN_TOOL = "update_plan"
 
-_EDIT_TOOLS = frozenset({"edit_file", "create_file"})
-_GUARDED_TOOLS = _EDIT_TOOLS | {"run_shell"}
+EDIT_TOOLS = frozenset({"edit_file", "create_file"})
+_GUARDED_TOOLS = EDIT_TOOLS | {"run_shell"}
 
 _MARKS = {"done": "[x]", "in_progress": "[>]", "pending": "[ ]"}
 
@@ -79,6 +79,7 @@ class PlanState:
     An update that only changes the status of steps is not a new plan: it does
     not count as a replan, and edits made before it still count.
     edits_since_last_tests counts the edits since the tests last ran.
+    edited_paths holds the paths that edits succeeded on, as the model gave them.
     """
 
     steps: tuple[PlanStep, ...] = ()
@@ -87,6 +88,7 @@ class PlanState:
     edits_since_plan: int = 0
     replans: int = 0
     edits_since_last_tests: int = 0
+    edited_paths: set[str] = field(default_factory=set)
 
     def record_plan(self, plan: UpdatePlanInput) -> None:
         old_texts = [step.text for step in self.steps]
@@ -100,14 +102,21 @@ class PlanState:
         self.needs_replan = False
         self.edits_since_plan = 0
 
-    def record_edit(self) -> None:
+    def record_edit(self, path: str | None = None) -> None:
         self.edits_since_plan += 1
+        if path:
+            self.edited_paths.add(_clean_path(path))
         self.edits_since_last_tests += 1
 
     def record_tests(self, result: RunResult) -> None:
         if self.edits_since_plan > 0 and not result.succeeded:
             self.needs_replan = True
         self.edits_since_last_tests = 0
+
+
+def _clean_path(path: str) -> str:
+    """The path as git would show it: with slashes, and no "." parts."""
+    return PurePosixPath(path.replace("\\", "/")).as_posix().removeprefix("./")
 
 
 def make_plan_tool(state: PlanState) -> Tool:
@@ -203,8 +212,8 @@ def _guard(
     tool: Tool, state: PlanState, policy: StopPolicy | None, require_plan: bool
 ) -> Tool:
     # Edits are always recorded. Commands only need wrapping to be refused.
-    if tool.name in _EDIT_TOOLS or (require_plan and tool.name in _GUARDED_TOOLS):
-        is_edit = tool.name in _EDIT_TOOLS
+    if tool.name in EDIT_TOOLS or (require_plan and tool.name in _GUARDED_TOOLS):
+        is_edit = tool.name in EDIT_TOOLS
         run = partial(_run_guarded, tool.run, state, policy, is_edit, require_plan)
         return replace(tool, run=run)
     if tool.name == "run_tests":
@@ -227,7 +236,7 @@ def _run_guarded(
         raise ToolError(_REPLAN)
     output = run(args)
     if is_edit:
-        state.record_edit()
+        state.record_edit(getattr(args, "path", None))
         if policy is not None:
             policy.on_edit()
     return output

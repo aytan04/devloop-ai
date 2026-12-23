@@ -34,6 +34,7 @@ from devloop.evals.runner import TaskResult, Variant
 from devloop.evals.selfcheck import TaskCheck
 from devloop.evals.workdir import SetupError
 from devloop.fakes import FakeLLMClient
+from devloop.nudge import NUDGE
 from devloop.repomap import estimate_tokens
 from devloop.transcript import TranscriptWriter, load_transcript
 
@@ -103,7 +104,7 @@ def test_help_lists_all_options():
         *("--verbose", "-v", "--version", "DEVLOOP_MODEL", "--test-cmd"),
         *("--allow-dirty", "--no-plan", "--max-tokens-total", "--no-wrap-up"),
         *("--repo-map-tokens", "--no-repo-map"),
-        *("--context-high", "--context-low", "--no-trim"),
+        *("--context-high", "--context-low", "--no-trim", "--no-nudge"),
     ):
         assert option in result.output
     assert "--repeat-limit" not in result.output
@@ -1826,3 +1827,101 @@ def test_eval_compare(tmp_path):
     missing = invoke("eval", "compare", before, tmp_path / "missing.json")
     assert missing.exit_code == 2
     assert "Could not read" in missing.output
+
+
+# --- The nudge and the files named in the summary -----------------------------
+
+READ_README = use_tool("read_file", path="README.md")
+CLAIMS_CHANGES = LLMResponse(
+    message=AssistantMessage(
+        content="**Problem:** x\n\n**Changes:**\n- src/app.py: fixed it"
+    ),
+    stop_reason="end_turn",
+)
+
+
+def last_summary(repo):
+    [path] = transcripts(repo)
+    events = [event for _, event in load_transcript(path).events]
+    [finished] = [event for event in events if isinstance(event, RunFinished)]
+    return finished.summary
+
+
+@pytest.mark.parametrize("flags", [(), ("--no-nudge",)])
+def test_the_nudge_comes_after_six_calls_and_no_nudge_turns_it_off(
+    repo, use_client, flags
+):
+    client = FakeLLMClient([PLAN, *[READ_README] * 6, DONE])
+    use_client(client)
+    result = invoke("go", "-C", repo, *flags)
+    assert result.exit_code == 0, result.output
+    results = [r.messages[-1].results[0].content for r in client.requests[2:]]
+    nudged = [NUDGE in content for content in results]
+    assert nudged == [False] * 5 + [not flags]
+    [path] = transcripts(repo)
+    assert load_transcript(path).meta["options"]["nudge"] is not flags
+
+
+def test_a_run_without_a_plan_gets_no_nudge(repo, use_client):
+    client = FakeLLMClient([*[READ_README] * 8, DONE])
+    use_client(client)
+    invoke("go", "-C", repo, "--no-plan")
+    results = [r.messages[-1].results[0].content for r in client.requests[1:]]
+    assert not any(NUDGE in content for content in results)
+
+
+def test_no_nudge_is_a_valid_eval_variant():
+    assert cli._devloop_flags_problem(["--no-nudge"]) is None
+
+
+def test_a_stopped_run_without_changes_says_so_whatever_the_model_claims(
+    git_repo, use_client
+):
+    client = FakeLLMClient([LIST, CLAIMS_CHANGES])
+    use_client(client)
+    result = invoke("go", "-C", git_repo, "--max-steps", 1)
+    assert result.exit_code == 1, result.output
+    assert client.requests[-1].messages[-1].content.endswith(
+        "Files actually changed in this run: none. Only report these as changes."
+    )
+    assert last_summary(git_repo).startswith(
+        "**Problem:** x\n\n**Changes:** No files were changed.\n- src/app.py"
+    )
+
+
+def test_the_summary_is_told_the_files_git_sees_changed(git_repo, use_client):
+    create = use_tool("create_file", path="notes.txt", content="hi\n")
+    edit = use_tool(
+        "edit_file", path="./README.md", old_string="# shopcart", new_string="# Shop"
+    )
+    use_client(client := FakeLLMClient([PLAN, create, edit, CLAIMS_CHANGES]))
+    result = invoke("go", "-C", git_repo, "--max-steps", 3, "--yes")
+    assert result.exit_code == 1, result.output
+    assert client.requests[-1].messages[-1].content.endswith(
+        "Files actually changed in this run: README.md, notes.txt. Only report "
+        "these as changes."
+    )
+    assert "No files were changed" not in last_summary(git_repo)
+
+
+def test_a_file_changed_before_the_run_is_named_if_the_run_edits_it(
+    git_repo, use_client
+):
+    readme = git_repo / "README.md"
+    readme.write_text(readme.read_text() + "More.\n")
+    edit = use_tool(
+        "edit_file", path="README.md", old_string="# shopcart", new_string="# Shop"
+    )
+    use_client(client := FakeLLMClient([PLAN, edit, SUMMARY]))
+    invoke("go", "-C", git_repo, "--max-steps", 2, "--yes", "--allow-dirty")
+    assert "changed in this run: README.md." in client.requests[-1].messages[-1].content
+
+
+def test_without_git_the_summary_is_told_the_files_edits_changed(repo, use_client):
+    create = use_tool("create_file", path="notes.txt", content="hi\n")
+    use_client(client := FakeLLMClient([PLAN, create, CLAIMS_CHANGES]))
+    invoke("go", "-C", repo, "--max-steps", 2, "--yes")
+    assert "changed in this run: notes.txt." in client.requests[-1].messages[-1].content
+    use_client(client := FakeLLMClient([LIST, CLAIMS_CHANGES]))
+    invoke("go", "-C", repo, "--max-steps", 1, "--no-transcript")
+    assert "changed in this run: none." in client.requests[-1].messages[-1].content

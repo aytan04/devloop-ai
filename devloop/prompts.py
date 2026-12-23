@@ -153,6 +153,12 @@ def _how_to_work(ctx: PromptContext) -> str:
         )
     steps += [
         "Make small, focused edits.",
+        "Write the change once you know where it goes, and verify it with "
+        "run_tests, not throwaway experiments; use run_shell for quick checks only "
+        "when the tests cannot answer.",
+        "Never put experiments or scratch code in existing test files; add tests "
+        "only for behaviour the task asks for. Leave tests that failed before you "
+        "started alone unless the task is about them.",
         "Run run_tests after changes and read the failures. If the test suite is "
         "BROKEN, first check the imports and syntax of the files you edited.",
     ]
