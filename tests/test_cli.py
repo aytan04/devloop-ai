@@ -1,4 +1,5 @@
 import io
+import os
 import re
 import shlex
 import shutil
@@ -11,7 +12,7 @@ import pytest
 from typer.testing import CliRunner
 
 import devloop
-from devloop import cli, repomap, transcript
+from devloop import cli, evals, repomap, transcript
 from devloop.agent import AgentResult
 from devloop.context import ContextTrimmer
 from devloop.contracts import (
@@ -113,7 +114,7 @@ def test_help_lists_all_options():
 def test_version():
     result = invoke("--version")
     assert result.exit_code == 0
-    assert result.output.strip() == devloop.__version__
+    assert result.output.strip() == f"devloop {devloop.__version__}"
 
 
 def test_python_dash_m_devloop():
@@ -123,7 +124,8 @@ def test_python_dash_m_devloop():
         capture_output=True,
         text=True,
     )
-    assert (result.returncode, result.stdout.strip()) == (0, devloop.__version__)
+    expected = (0, f"devloop {devloop.__version__}")
+    assert (result.returncode, result.stdout.strip()) == expected
 
 
 def test_successful_run(repo, use_client):
@@ -1514,6 +1516,65 @@ def test_eval_list():
     ):
         assert task_id in result.output
     assert "Make all the tests pass" in result.output
+
+
+EVAL_COMMANDS = [
+    ("list",),
+    ("check-tasks",),
+    ("run", "--yes"),
+    ("compare", "a.json", "b.json"),
+    ("analyze", "results.json"),
+]
+
+
+@pytest.mark.parametrize("missing", ["EVALS_DIR", "FIXTURES_DIR"])
+@pytest.mark.parametrize("command", EVAL_COMMANDS)
+def test_eval_commands_need_a_source_checkout(monkeypatch, tmp_path, missing, command):
+    monkeypatch.setattr(evals, missing, tmp_path / "missing")
+    result = invoke("eval", *command)
+    assert result.exit_code == 2
+    message = " ".join(result.output.split())
+    assert message == evals.NEEDS_CHECKOUT
+
+
+def run_installed_copy(tmp_path, *args, project_dir=None):
+    """Run python -m devloop from a copy of the package, outside any checkout."""
+    site = tmp_path / "site"
+    if not site.exists():
+        shutil.copytree(
+            PROJECT / "devloop",
+            site / "devloop",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+    env = {k: v for k, v in os.environ.items() if k != "DEVLOOP_PROJECT_DIR"}
+    env["PYTHONPATH"] = str(site)
+    if project_dir is not None:
+        env["DEVLOOP_PROJECT_DIR"] = str(project_dir)
+    return subprocess.run(
+        [sys.executable, "-m", "devloop", *args],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        encoding="utf-8",
+    )
+
+
+def test_an_installed_devloop_without_a_checkout_explains_where_evals_run(tmp_path):
+    result = run_installed_copy(tmp_path, "eval", "list")
+    assert result.returncode == 2
+    assert " ".join(result.stderr.split()) == evals.NEEDS_CHECKOUT
+    # Everything else still works.
+    version = run_installed_copy(tmp_path, "--version")
+    assert version.stdout.strip() == f"devloop {devloop.__version__}"
+
+
+def test_devloop_project_dir_names_the_checkout(tmp_path):
+    result = run_installed_copy(tmp_path, "eval", "list", project_dir=PROJECT)
+    assert result.returncode == 0, result.stderr
+    assert "feature-medium" in result.stdout
+    empty = run_installed_copy(tmp_path, "eval", "list", project_dir=tmp_path)
+    assert empty.returncode == 2
+    assert "source checkout" in empty.stderr
 
 
 def test_eval_without_a_command_shows_its_commands():

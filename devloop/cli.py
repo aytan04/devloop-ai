@@ -36,6 +36,7 @@ from devloop.contracts import (
     RunStatus,
 )
 from devloop.edit_tools import make_edit_tools
+from devloop import evals
 from devloop.evals import RESULTS_DIR
 from devloop.evals.analyze import analysis_path, analysis_report, analyze_eval
 from devloop.evals.report import (
@@ -142,6 +143,15 @@ eval_app = typer.Typer(
 tools_app.add_typer(eval_app, name="eval")
 
 
+@eval_app.callback()
+def _eval_needs_checkout() -> None:
+    # An installed devloop has no evals/ and fixtures/: they are not packaged.
+    if not evals.has_source_checkout():
+        message = Text(evals.NEEDS_CHECKOUT, "red")
+        Console(stderr=True).print(message, soft_wrap=True)
+        raise typer.Exit(_SETUP_ERROR)
+
+
 def make_client(model: str) -> LLMClient:
     """Create the model client. Tests replace this with a fake."""
     return GeminiClient(model=model)
@@ -157,7 +167,7 @@ def stdin_is_interactive() -> bool:
 
 def _print_version(value: bool) -> None:
     if value:
-        typer.echo(__version__)
+        typer.echo(f"devloop {__version__}")
         raise typer.Exit()
 
 

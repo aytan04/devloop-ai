@@ -1,7 +1,30 @@
 [project]
+# "devloop" is taken on PyPI. The command is still devloop.
 name = "devloop-ai"
 dynamic = ["version"]
+description = "A terminal coding agent: give it a task, it reads your repo, edits code and runs the tests until they pass."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
+# TODO: fill in. An email, if added, must be a real address or the build fails.
+authors = [{ name = "TODO" }]
+keywords = ["agent", "coding agent", "llm", "gemini", "cli", "pytest", "developer tools"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development",
+    "Topic :: Software Development :: Quality Assurance",
+    "Topic :: Software Development :: Testing",
+]
 dependencies = [
     "google-genai>=3.9",
     "pathspec>=0.12",
@@ -11,18 +34,27 @@ dependencies = [
     "typer>=0.16",
 ]
 
+[project.urls]
+Homepage = "https://github.com/aytan04/devloop-ai"
+Repository = "https://github.com/aytan04/devloop-ai"
+Issues = "https://github.com/aytan04/devloop-ai/issues"
+
 [project.scripts]
 devloop = "devloop.cli:main"
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+dev = ["pytest>=8", "build>=1.2.1", "twine>=6.1"]
 
 [build-system]
-requires = ["setuptools>=68"]
+# 77 is the first to take an SPDX license and license-files (PEP 639).
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
-[tool.setuptools]
-packages = ["devloop", "devloop.evals"]
+# Only the devloop package and its subpackages: tests/, fixtures/ and evals/
+# are files of the repository, not of the package.
+[tool.setuptools.packages.find]
+include = ["devloop*"]
+exclude = ["tests*", "fixtures*", "evals*"]
 
 [tool.setuptools.dynamic]
 version = { attr = "devloop.__version__" }
