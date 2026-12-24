@@ -9,3 +9,7 @@ __pycache__/
 # Results of devloop eval run, with their transcripts and kept copies.
 evals/results/*
 !evals/results/.gitkeep
+
+# Packaging
+/build/
+/dist/
